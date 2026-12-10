@@ -230,6 +230,7 @@ impl ApplicationHandler<UserEvent> for WindowsTrayApp {
                 };
                 if ev.id == handles.quit_id {
                     let _ = self.worker_tx.send(WorkerCommand::Shutdown);
+                    self.tray_icon = None;
                     event_loop.exit();
                     return;
                 }

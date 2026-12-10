@@ -100,8 +100,12 @@ where
         // Query state if connected
         if let Some(ref d) = dev {
             let mut pending = PendingEvents::default();
-            let poll_due =
-                last_battery_poll.elapsed() >= Duration::from_secs(config.battery_poll_secs.max(10));
+            let poll_secs = if state.online {
+                config.battery_poll_secs.max(10)
+            } else {
+                3
+            };
+            let poll_due = last_battery_poll.elapsed() >= Duration::from_secs(poll_secs);
 
             if force_refresh || poll_due {
                 last_battery_poll = Instant::now();

@@ -157,11 +157,21 @@ fn render_previews(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+fn attach_parent_console() {
+    use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
 fn main() {
     let config = AppConfig::load();
     let args: Vec<String> = std::env::args().collect();
 
     if args.iter().any(|a| a == "--probe") {
+        #[cfg(target_os = "windows")]
+        attach_parent_console();
         if let Err(e) = run_probe(&config) {
             eprintln!("Erro: {e}");
             std::process::exit(1);
@@ -170,6 +180,8 @@ fn main() {
     }
 
     if let Some(pos) = args.iter().position(|a| a == "--render-preview") {
+        #[cfg(target_os = "windows")]
+        attach_parent_console();
         let dir = args
             .get(pos + 1)
             .map(Path::new)

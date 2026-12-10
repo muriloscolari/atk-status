@@ -1,7 +1,7 @@
 use hidapi::{DeviceInfo, HidApi, HidDevice};
 
 pub const ATK_VID: u16 = 0x373B;
-pub const COMPX_USAGE_PAGE: u16 = 0xFF04;
+pub const COMPX_USAGE_PAGE: u16 = 0xFF02;
 pub const COMPX_USAGE: u16 = 0x0002;
 pub const REPORT_ID: u8 = 0x08;
 pub const IGNORE_REPORT_ID: u8 = 0x0D;

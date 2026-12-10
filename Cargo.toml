@@ -21,6 +21,7 @@ tray-icon = "0.19"
 winit = "0.30"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_System_Console",
     "Win32_UI_Controls_Dialogs",
     "Win32_System_Registry",
 ] }
