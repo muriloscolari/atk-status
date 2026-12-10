@@ -1,6 +1,6 @@
 use crate::config::{AppConfig, ColorRgb};
 #[cfg(target_os = "windows")]
-use crate::icon::render_tray_rgba;
+use crate::icon::{render_tray_ico, render_tray_rgba};
 #[cfg(target_os = "linux")]
 use crate::protocol::BatteryInfo;
 use crate::protocol::MouseState;
@@ -29,6 +29,25 @@ pub fn render_state_icon_rgba(config: &AppConfig, state: &MouseState, size: u32)
         state.battery,
         config.show_battery_ring,
         size,
+    )
+}
+
+#[cfg(target_os = "windows")]
+pub fn render_state_icon_ico(
+    config: &AppConfig,
+    state: &MouseState,
+    sizes: &[u32],
+) -> Result<Vec<u8>, String> {
+    let (color, glyph, dimmed) = active_profile_visual(config, state);
+    render_tray_ico(
+        config.icon_style,
+        color,
+        glyph,
+        state.connected,
+        dimmed,
+        state.battery,
+        config.show_battery_ring,
+        sizes,
     )
 }
 

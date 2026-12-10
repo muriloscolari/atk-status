@@ -209,6 +209,130 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
 }
 
 #[cfg(target_os = "windows")]
+fn read_personalize_dword(value_name: &str) -> Option<u32> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
+    };
+
+    let subkey = to_wide_null("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    let val = to_wide_null(value_name);
+    let mut hkey: HKEY = std::ptr::null_mut();
+    unsafe {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return None;
+        }
+        let mut data: u32 = 0;
+        let mut data_type: u32 = 0;
+        let mut size: u32 = std::mem::size_of::<u32>() as u32;
+        let ok = RegQueryValueExW(
+            hkey,
+            val.as_ptr(),
+            std::ptr::null_mut(),
+            &mut data_type,
+            &mut data as *mut u32 as *mut u8,
+            &mut size,
+        ) == 0;
+        RegCloseKey(hkey);
+        if ok && data_type == REG_DWORD {
+            Some(data)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn is_windows_dark_theme() -> bool {
+    // SystemUsesLightTheme controls the taskbar & tray menus; fall back to AppsUseLightTheme.
+    let system_dark = read_personalize_dword("SystemUsesLightTheme") == Some(0);
+    let apps_dark = read_personalize_dword("AppsUseLightTheme") == Some(0);
+    system_dark || apps_dark
+}
+
+/// Enable native Windows 10/11 dark mode for Win32 popup context menus (`TrackPopupMenu`).
+#[cfg(target_os = "windows")]
+pub fn enable_windows_dark_menus() {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+
+    unsafe {
+        let uxtheme = LoadLibraryA(b"uxtheme.dll\0".as_ptr());
+        if uxtheme.is_null() {
+            return;
+        }
+        // Ordinal 135: SetPreferredAppMode (1 = AllowDark, 2 = ForceDark)
+        if let Some(proc) = GetProcAddress(uxtheme, 135usize as *const u8) {
+            let set_preferred_app_mode: unsafe extern "system" fn(i32) -> i32 =
+                std::mem::transmute(proc);
+            let mode = if is_windows_dark_theme() { 2 } else { 1 };
+            set_preferred_app_mode(mode);
+        }
+        // Ordinal 136: FlushMenuThemes
+        if let Some(proc) = GetProcAddress(uxtheme, 136usize as *const u8) {
+            let flush_menu_themes: unsafe extern "system" fn() = std::mem::transmute(proc);
+            flush_menu_themes();
+        }
+    }
+}
+
+/// Apply `AllowDarkModeForWindow` to `tray-icon`'s hidden message window(s) owned by this process.
+#[cfg(target_os = "windows")]
+pub fn apply_dark_mode_to_tray_windows() {
+    use windows_sys::Win32::Foundation::{BOOL, HWND};
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId};
+
+    let dark = is_windows_dark_theme();
+    unsafe {
+        let uxtheme = LoadLibraryA(b"uxtheme.dll\0".as_ptr());
+        if uxtheme.is_null() {
+            return;
+        }
+        let allow_for_window: Option<unsafe extern "system" fn(HWND, BOOL) -> BOOL> =
+            GetProcAddress(uxtheme, 133usize as *const u8).map(|p| std::mem::transmute(p));
+        let flush_menu_themes: Option<unsafe extern "system" fn()> =
+            GetProcAddress(uxtheme, 136usize as *const u8).map(|p| std::mem::transmute(p));
+
+        if let Some(allow_fn) = allow_for_window {
+            let class_name = to_wide_null("tray_icon_app");
+            let current_pid = GetCurrentProcessId();
+            let mut hwnd: HWND = std::ptr::null_mut();
+            loop {
+                hwnd = FindWindowExW(
+                    std::ptr::null_mut(),
+                    hwnd,
+                    class_name.as_ptr(),
+                    std::ptr::null(),
+                );
+                if hwnd.is_null() {
+                    break;
+                }
+                let mut pid: u32 = 0;
+                GetWindowThreadProcessId(hwnd, &mut pid);
+                if pid == current_pid {
+                    allow_fn(hwnd, if dark { 1 } else { 0 });
+                }
+            }
+        }
+        if let Some(flush_fn) = flush_menu_themes {
+            flush_fn();
+        }
+    }
+}
+
+/// Native physical pixel size of a Windows taskbar small icon (`SM_CXSMICON` x `SM_CYSMICON`).
+#[cfg(target_os = "windows")]
+pub fn windows_small_icon_size() -> (u32, u32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON, SM_CYSMICON};
+
+    unsafe {
+        let cx = GetSystemMetrics(SM_CXSMICON).clamp(16, 64) as u32;
+        let cy = GetSystemMetrics(SM_CYSMICON).clamp(16, 64) as u32;
+        (cx, cy)
+    }
+}
+
+#[cfg(target_os = "windows")]
 pub fn pick_custom_color(current: ColorRgb, _title: &str) -> Option<ColorRgb> {
     use windows_sys::Win32::UI::Controls::Dialogs::{
         ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW,

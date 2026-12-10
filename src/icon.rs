@@ -5,23 +5,61 @@ use tiny_skia::{Pixmap, Transform};
 
 #[cfg(target_os = "linux")]
 pub const MULTI_DPI_SIZES: &[u32] = &[24, 32, 48, 64];
-#[cfg(target_os = "windows")]
-pub const WINDOWS_ICON_SIZE: u32 = 64;
 #[cfg(target_os = "linux")]
 pub const TOOLTIP_ICON_SIZE: u32 = 64;
 pub const SWATCH_SIZE: u32 = 18;
 
+fn downsample_premultiplied(src: &Pixmap, factor: u32) -> Pixmap {
+    let dst_w = src.width() / factor;
+    let dst_h = src.height() / factor;
+    let mut dst = Pixmap::new(dst_w, dst_h).expect("valid downsampled icon size");
+    let src_w = src.width() as usize;
+    let src_data = src.data();
+    let dst_data = dst.data_mut();
+    let area = (factor * factor) as u32;
+    let half = area / 2;
+    let f = factor as usize;
+
+    for y in 0..dst_h as usize {
+        for x in 0..dst_w as usize {
+            let (mut r, mut g, mut b, mut a) = (0u32, 0u32, 0u32, 0u32);
+            for sy in 0..f {
+                let row = (y * f + sy) * src_w;
+                for sx in 0..f {
+                    let idx = (row + x * f + sx) * 4;
+                    r += src_data[idx] as u32;
+                    g += src_data[idx + 1] as u32;
+                    b += src_data[idx + 2] as u32;
+                    a += src_data[idx + 3] as u32;
+                }
+            }
+            let out_idx = (y * dst_w as usize + x) * 4;
+            dst_data[out_idx] = ((r + half) / area) as u8;
+            dst_data[out_idx + 1] = ((g + half) / area) as u8;
+            dst_data[out_idx + 2] = ((b + half) / area) as u8;
+            dst_data[out_idx + 3] = ((a + half) / area) as u8;
+        }
+    }
+    dst
+}
+
 fn render_svg_to_pixmap(svg: &str, size: u32) -> Pixmap {
-    let mut pixmap = Pixmap::new(size, size).expect("valid icon size");
+    let ss_factor = if size <= 32 { 4 } else { 1 };
+    let render_size = size * ss_factor;
+    let mut pixmap = Pixmap::new(render_size, render_size).expect("valid icon size");
     let opt = resvg::usvg::Options::default();
     if let Ok(tree) = resvg::usvg::Tree::from_str(svg, &opt) {
         let tree_size = tree.size();
-        let sx = size as f32 / tree_size.width();
-        let sy = size as f32 / tree_size.height();
+        let sx = render_size as f32 / tree_size.width();
+        let sy = render_size as f32 / tree_size.height();
         let transform = Transform::from_scale(sx, sy);
         resvg::render(&tree, transform, &mut pixmap.as_mut());
     }
-    pixmap
+    if ss_factor > 1 {
+        downsample_premultiplied(&pixmap, ss_factor)
+    } else {
+        pixmap
+    }
 }
 
 /// Convert `tiny_skia::Pixmap` (premultiplied RGBA) to unpremultiplied RGBA8888.
@@ -86,21 +124,26 @@ fn build_battery_ring_svg(
     connected: bool,
     dimmed: bool,
     show_ring: bool,
+    compact: bool,
 ) -> String {
     if !show_ring {
         return String::new();
     }
-    let radius = 26.8f32;
+    let radius = if compact { 27.2f32 } else { 26.8f32 };
+    let track_width = if compact { 6.2f32 } else { 4.2f32 };
+    let ring_width = if compact { 6.4f32 } else { 4.4f32 };
+    let track_opacity = if compact { 0.24f32 } else { 0.13f32 };
     let circumference = 2.0 * PI * radius;
 
     if !connected {
+        let stroke_w = if compact { 5.2f32 } else { 3.6f32 };
         return format!(
-            r##"<circle cx="32" cy="32" r="{radius:.2}" fill="none" stroke="#475569" stroke-width="3.6" stroke-dasharray="4.5 5.5" opacity="0.55"/>"##
+            r##"<circle cx="32" cy="32" r="{radius:.2}" fill="none" stroke="#64748B" stroke-width="{stroke_w:.1}" stroke-dasharray="6.0 6.0" opacity="0.72"/>"##
         );
     }
 
     let track = format!(
-        r##"<circle cx="32" cy="32" r="{radius:.2}" fill="none" stroke="#FFFFFF" stroke-width="4.2" opacity="0.13"/>"##
+        r##"<circle cx="32" cy="32" r="{radius:.2}" fill="none" stroke="#FFFFFF" stroke-width="{track_width:.1}" opacity="{track_opacity:.2}"/>"##
     );
 
     let Some(bat) = battery else {
@@ -111,12 +154,12 @@ fn build_battery_ring_svg(
     let dash = (circumference * pct).max(if bat.level > 0 { 2.5 } else { 0.0 });
     let gap = (circumference - dash).max(0.0);
     let ring_col = battery_ring_color(bat);
-    let ring_opacity = if dimmed { 0.55 } else { 0.98 };
+    let ring_opacity = if dimmed { 0.58 } else { 1.0 };
 
     format!(
         r##"{track}
         <circle cx="32" cy="32" r="{radius:.2}" fill="none"
-            stroke="{ring_col}" stroke-width="4.4" stroke-linecap="round"
+            stroke="{ring_col}" stroke-width="{ring_width:.1}" stroke-linecap="round"
             stroke-dasharray="{dash:.2} {gap:.2}"
             transform="rotate(-90 32 32)" opacity="{ring_opacity:.2}"/>"##
     )
@@ -128,10 +171,11 @@ fn build_corner_badge_svg(
     charging: bool,
     dimmed: bool,
     connected: bool,
+    compact: bool,
 ) -> String {
-    let badge_bg = "#0C111B";
+    let badge_bg = "#0A0F1A";
     let badge_ring = if !connected {
-        "#64748B"
+        "#94A3B8"
     } else if charging {
         "#38BDF8"
     } else if dimmed {
@@ -139,6 +183,41 @@ fn build_corner_badge_svg(
     } else {
         accent_hex
     };
+
+    if compact {
+        // Larger, bold high-contrast badge tuned for 16px-24px Windows taskbar icons
+        let inner = if charging && connected {
+            r##"<path d="M 48.8 35.5 L 40.4 47.2 L 46.2 47.2 L 44.8 56.5 L 53.6 44.4 L 47.8 44.4 Z" fill="#38BDF8"/>"##
+                .to_string()
+        } else {
+            let ch = if !connected {
+                '?'
+            } else if dimmed {
+                'Z'
+            } else {
+                glyph_char
+            };
+            let path = glyph_svg_path(ch);
+            let stroke_col = if dimmed || !connected {
+                "#E2E8F0"
+            } else {
+                "#FFFFFF"
+            };
+            format!(
+                r##"<g transform="translate(36.0, 36.0) scale(1.05)">
+                    <path d="{path}" fill="none" stroke="{stroke_col}" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+                </g>"##
+            )
+        };
+
+        return format!(
+            r##"<g>
+                <circle cx="46.5" cy="46.5" r="16.4" fill="#070B12"/>
+                <circle cx="46.5" cy="46.5" r="14.2" fill="{badge_bg}" stroke="{badge_ring}" stroke-width="2.6"/>
+                {inner}
+            </g>"##
+        );
+    }
 
     let inner = if charging && connected {
         // Crisp lightning bolt centered in badge (49, 49)
@@ -175,7 +254,7 @@ fn build_corner_badge_svg(
     )
 }
 
-pub fn build_tray_svg(
+pub fn build_tray_svg_for_size(
     style: IconStyle,
     color: ColorRgb,
     glyph_char: char,
@@ -183,20 +262,22 @@ pub fn build_tray_svg(
     dimmed: bool,
     battery: Option<BatteryInfo>,
     show_battery_ring: bool,
+    size: u32,
 ) -> String {
+    let compact = size <= 24;
     let effective = if !connected {
-        ColorRgb::new(100, 116, 139)
+        ColorRgb::new(118, 134, 158)
     } else if dimmed {
-        color.darken(0.38)
+        color.darken(0.35)
     } else {
         color
     };
 
-    let c_light = effective.lighten(0.28).to_hex();
+    let c_light = effective.lighten(if compact { 0.34 } else { 0.28 }).to_hex();
     let c_mid = effective.to_hex();
-    let c_dark = effective.darken(0.28).to_hex();
+    let c_dark = effective.darken(if compact { 0.20 } else { 0.28 }).to_hex();
     let charging = battery.map(|b| b.charging).unwrap_or(false);
-    let ring_svg = build_battery_ring_svg(battery, connected, dimmed, show_battery_ring);
+    let ring_svg = build_battery_ring_svg(battery, connected, dimmed, show_battery_ring, compact);
 
     match style {
         IconStyle::MouseRing => {
@@ -208,14 +289,58 @@ pub fn build_tray_svg(
                 0.30
             };
             let mouse_opacity = if !connected {
-                0.55
+                0.62
             } else if dimmed {
-                0.78
+                0.80
             } else {
                 1.0
             };
-            let corner_badge =
-                build_corner_badge_svg(glyph_char, &c_mid, charging, dimmed, connected);
+            let corner_badge = build_corner_badge_svg(
+                glyph_char,
+                &c_mid,
+                charging,
+                dimmed,
+                connected,
+                compact,
+            );
+
+            if compact {
+                // Optical small-size MouseRing layout (16px-24px): full-bleed disc, bolder mouse & crisp badge
+                return format!(
+                    r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1E2738"/>
+      <stop offset="100%" stop-color="#0D121D"/>
+    </linearGradient>
+    <linearGradient id="mouseFill" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="{c_light}"/>
+      <stop offset="55%" stop-color="{c_mid}"/>
+      <stop offset="100%" stop-color="{c_dark}"/>
+    </linearGradient>
+  </defs>
+
+  <circle cx="32" cy="32" r="31.2" fill="url(#bg)"/>
+  {ring_svg}
+
+  <!-- Bold high-contrast mouse silhouette shifted slightly upper-left for generous badge clearance -->
+  <g opacity="{mouse_opacity:.2}" transform="translate(-3.0, -1.5)">
+    <path d="M 32 12.0
+             C 40.4 12.0 44.5 17.0 44.5 26.2
+             C 44.5 33.8 43.8 39.6 42.6 44.0
+             C 41.0 49.4 37.0 52.2 32 52.2
+             C 27.0 52.2 23.0 49.4 21.4 44.0
+             C 20.2 39.6 19.5 33.8 19.5 26.2
+             C 19.5 17.0 23.6 12.0 32 12.0 Z"
+          fill="url(#mouseFill)"/>
+    <rect x="29.6" y="18.0" width="4.8" height="10.2" rx="2.4" fill="#0B101A"/>
+    <rect x="30.8" y="19.6" width="2.4" height="7.0" rx="1.2" fill="#FFFFFF" opacity="0.95"/>
+  </g>
+
+  {corner_badge}
+</svg>"##
+                );
+            }
 
             format!(
                 r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
@@ -286,7 +411,13 @@ pub fn build_tray_svg(
             } else {
                 ""
             };
-            let y_shift = if charging && connected { 14.0 } else { 17.0 };
+            let (bg_r, badge_r, scale, x_off, y_shift, stroke_w) = if compact {
+                let y = if charging && connected { 11.5 } else { 14.5 };
+                (31.2, 21.6, 1.75, 14.5, y, 3.4)
+            } else {
+                let y = if charging && connected { 14.0 } else { 17.0 };
+                (30.2, 21.4, 1.50, 17.0, y, 2.7)
+            };
 
             format!(
                 r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
@@ -302,21 +433,22 @@ pub fn build_tray_svg(
     </linearGradient>
   </defs>
 
-  <circle cx="32" cy="32" r="30.2" fill="url(#bg)" stroke="#090D14" stroke-width="1.6"/>
+  <circle cx="32" cy="32" r="{bg_r:.1}" fill="url(#bg)"/>
   {ring_svg}
-  <circle cx="32" cy="32" r="21.4" fill="url(#badgeFill)" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="1.0"/>
+  <circle cx="32" cy="32" r="{badge_r:.1}" fill="url(#badgeFill)"/>
 
   <!-- Subtle dark drop shadow behind numeral -->
-  <g transform="translate(17.0, {y_shift_shadow:.1}) scale(1.5)">
-    <path d="{path}" fill="none" stroke="#090D14" stroke-opacity="0.45" stroke-width="3.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <g transform="translate({x_off:.1}, {y_shift_shadow:.1}) scale({scale:.2})">
+    <path d="{path}" fill="none" stroke="#090D14" stroke-opacity="0.50" stroke-width="{shadow_w:.1}" stroke-linecap="round" stroke-linejoin="round"/>
   </g>
   <!-- Crisp geometric numeral -->
-  <g transform="translate(17.0, {y_shift:.1}) scale(1.5)">
-    <path d="{path}" fill="none" stroke="#FFFFFF" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round"/>
+  <g transform="translate({x_off:.1}, {y_shift:.1}) scale({scale:.2})">
+    <path d="{path}" fill="none" stroke="#FFFFFF" stroke-width="{stroke_w:.1}" stroke-linecap="round" stroke-linejoin="round"/>
   </g>
   {charging_dot}
 </svg>"##,
-                y_shift_shadow = y_shift + 1.2
+                y_shift_shadow = y_shift + 1.2,
+                shadow_w = stroke_w + 0.4,
             )
         }
     }
@@ -333,7 +465,7 @@ pub fn render_tray_rgba(
     show_battery_ring: bool,
     size: u32,
 ) -> Vec<u8> {
-    let svg = build_tray_svg(
+    let svg = build_tray_svg_for_size(
         style,
         color,
         glyph_char,
@@ -341,6 +473,7 @@ pub fn render_tray_rgba(
         dimmed,
         battery,
         show_battery_ring,
+        size,
     );
     let pixmap = render_svg_to_pixmap(&svg, size);
     pixmap_to_straight_rgba(&pixmap)
@@ -357,7 +490,7 @@ pub fn render_tray_argb32(
     show_battery_ring: bool,
     size: u32,
 ) -> Vec<u8> {
-    let svg = build_tray_svg(
+    let svg = build_tray_svg_for_size(
         style,
         color,
         glyph_char,
@@ -365,6 +498,7 @@ pub fn render_tray_argb32(
         dimmed,
         battery,
         show_battery_ring,
+        size,
     );
     let pixmap = render_svg_to_pixmap(&svg, size);
     pixmap_to_argb32(&pixmap)
@@ -380,7 +514,7 @@ pub fn render_tray_png(
     show_battery_ring: bool,
     size: u32,
 ) -> Result<Vec<u8>, String> {
-    let svg = build_tray_svg(
+    let svg = build_tray_svg_for_size(
         style,
         color,
         glyph_char,
@@ -388,9 +522,72 @@ pub fn render_tray_png(
         dimmed,
         battery,
         show_battery_ring,
+        size,
     );
     let pixmap = render_svg_to_pixmap(&svg, size);
     pixmap.encode_png().map_err(|e| format!("PNG encode: {e}"))
+}
+
+/// Pack multiple PNG-encoded 32-bit ARGB icon frames into a Windows `.ico` container.
+/// Windows Vista+ natively decodes PNG-in-ICO with full 32-bit alpha and zero AND-mask corruption.
+#[cfg(any(target_os = "windows", test))]
+pub fn encode_ico_from_pngs(entries: &[(u32, Vec<u8>)]) -> Vec<u8> {
+    let count = entries.len() as u16;
+    let header_size = 6usize + (entries.len() * 16);
+    let total_png_bytes: usize = entries.iter().map(|(_, p)| p.len()).sum();
+    let mut out = Vec::with_capacity(header_size + total_png_bytes);
+
+    // ICONDIR header
+    out.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    out.extend_from_slice(&1u16.to_le_bytes()); // type: 1 = ICO
+    out.extend_from_slice(&count.to_le_bytes());
+
+    let mut offset = header_size as u32;
+    for (size, png) in entries {
+        let dim = if *size >= 256 { 0u8 } else { *size as u8 };
+        out.push(dim); // bWidth
+        out.push(dim); // bHeight
+        out.push(0); // bColorCount
+        out.push(0); // bReserved
+        out.extend_from_slice(&1u16.to_le_bytes()); // wPlanes
+        out.extend_from_slice(&32u16.to_le_bytes()); // wBitCount
+        out.extend_from_slice(&(png.len() as u32).to_le_bytes()); // dwBytesInRes
+        out.extend_from_slice(&offset.to_le_bytes()); // dwImageOffset
+        offset += png.len() as u32;
+    }
+
+    for (_, png) in entries {
+        out.extend_from_slice(png);
+    }
+    out
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub fn render_tray_ico(
+    style: IconStyle,
+    color: ColorRgb,
+    glyph_char: char,
+    connected: bool,
+    dimmed: bool,
+    battery: Option<BatteryInfo>,
+    show_battery_ring: bool,
+    sizes: &[u32],
+) -> Result<Vec<u8>, String> {
+    let mut frames = Vec::with_capacity(sizes.len());
+    for &sz in sizes {
+        let png = render_tray_png(
+            style,
+            color,
+            glyph_char,
+            connected,
+            dimmed,
+            battery,
+            show_battery_ring,
+            sz,
+        )?;
+        frames.push((sz, png));
+    }
+    Ok(encode_ico_from_pngs(&frames))
 }
 
 fn build_swatch_svg(color: ColorRgb, selected: bool) -> String {
@@ -479,5 +676,31 @@ mod tests {
         )
         .unwrap();
         assert!(png.starts_with(b"\x89PNG"));
+    }
+
+    #[test]
+    fn renders_valid_multi_size_ico() {
+        let ico = render_tray_ico(
+            IconStyle::MouseRing,
+            ColorRgb::new(59, 130, 246),
+            '1',
+            true,
+            false,
+            Some(BatteryInfo {
+                level: 85,
+                charging: false,
+                voltage_mv: 4235,
+            }),
+            true,
+            &[16, 24, 32],
+        )
+        .unwrap();
+        // ICONDIR: reserved=0, type=1, count=3
+        assert_eq!(&ico[0..6], &[0, 0, 1, 0, 3, 0]);
+        // First entry is 16x16 and its PNG payload starts with PNG magic
+        assert_eq!(ico[6], 16);
+        assert_eq!(ico[7], 16);
+        let first_offset = u32::from_le_bytes([ico[18], ico[19], ico[20], ico[21]]) as usize;
+        assert!(ico[first_offset..].starts_with(b"\x89PNG"));
     }
 }

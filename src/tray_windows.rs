@@ -1,10 +1,13 @@
 use crate::config::{AppConfig, ColorRgb, IconStyle, PRESET_COLORS};
-use crate::icon::{render_color_swatch_rgba, SWATCH_SIZE, WINDOWS_ICON_SIZE};
-use crate::platform::{is_autostart_enabled, pick_custom_color, set_autostart};
+use crate::icon::{render_color_swatch_rgba, SWATCH_SIZE};
+use crate::platform::{
+    apply_dark_mode_to_tray_windows, enable_windows_dark_menus, is_autostart_enabled,
+    pick_custom_color, set_autostart, windows_small_icon_size,
+};
 use crate::protocol::MouseState;
 use crate::ui_shared::{
     format_battery_row, format_device_header, format_tooltip, open_config_folder,
-    render_state_icon_rgba,
+    render_state_icon_ico, render_state_icon_rgba,
 };
 use crate::worker::{spawn_hid_worker, WorkerCommand};
 use std::sync::mpsc::Sender;
@@ -173,10 +176,34 @@ struct WindowsTrayApp {
     handles: Option<MenuHandles>,
 }
 
+fn build_tray_icon(config: &AppConfig, state: &MouseState) -> Option<Icon> {
+    let (sm_cx, sm_cy) = windows_small_icon_size();
+    let mut sizes = vec![16, 20, 24, 32, 48, 64];
+    if !sizes.contains(&sm_cx) {
+        sizes.push(sm_cx);
+        sizes.sort_unstable();
+    }
+
+    // Load via native multi-size PNG-in-ICO (`LoadImageW`) to get exact SM_CXSMICON pixels
+    // with lossless 32-bit alpha and bypass `tray-icon::Icon::from_rgba`'s CreateIcon AND-mask bug.
+    if let Ok(ico_bytes) = render_state_icon_ico(config, state, &sizes) {
+        let tmp_path = std::env::temp_dir().join(format!("atk-status-{}.ico", std::process::id()));
+        if std::fs::write(&tmp_path, &ico_bytes).is_ok() {
+            let loaded = Icon::from_path(&tmp_path, Some((sm_cx, sm_cy))).ok();
+            let _ = std::fs::remove_file(&tmp_path);
+            if loaded.is_some() {
+                return loaded;
+            }
+        }
+    }
+
+    let rgba = render_state_icon_rgba(config, state, sm_cx);
+    Icon::from_rgba(rgba, sm_cx, sm_cy).ok()
+}
+
 impl WindowsTrayApp {
     fn sync_tray(&mut self) {
-        let rgba = render_state_icon_rgba(&self.config, &self.state, WINDOWS_ICON_SIZE);
-        let icon = Icon::from_rgba(rgba, WINDOWS_ICON_SIZE, WINDOWS_ICON_SIZE).ok();
+        let icon = build_tray_icon(&self.config, &self.state);
         let (title, desc) = format_tooltip(&self.config, &self.state);
         let tooltip = format!("{title}\n{desc}");
         let handles = build_menu(&self.config, &self.state, self.autostart);
@@ -194,6 +221,7 @@ impl WindowsTrayApp {
                 .with_icon(ic)
                 .build()
             {
+                apply_dark_mode_to_tray_windows();
                 self.tray_icon = Some(tray);
             }
         }
@@ -306,6 +334,8 @@ impl ApplicationHandler<UserEvent> for WindowsTrayApp {
 }
 
 pub fn run(config: AppConfig) -> Result<(), String> {
+    enable_windows_dark_menus();
+
     let event_loop = EventLoop::<UserEvent>::with_user_event()
         .build()
         .map_err(|e| format!("Falha ao criar event loop: {e}"))?;
