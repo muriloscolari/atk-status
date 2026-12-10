@@ -22,9 +22,10 @@ pub struct UpdateInfo {
 #[derive(Debug, Deserialize)]
 struct GhRelease {
     tag_name: String,
-    html_url: String,
     #[serde(default)]
-    body: String,
+    html_url: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
     #[serde(default)]
     assets: Vec<GhAsset>,
 }
@@ -107,10 +108,10 @@ pub fn check_for_update() -> Result<Option<UpdateInfo>, String> {
 
     Ok(Some(UpdateInfo {
         version: release.tag_name.trim_start_matches(['v', 'V']).to_string(),
-        release_url: release.html_url,
+        release_url: release.html_url.unwrap_or_default(),
         asset_name: asset.name.clone(),
         download_url: asset.browser_download_url.clone(),
-        notes: release.body,
+        notes: release.body.unwrap_or_default(),
     }))
 }
 
@@ -255,5 +256,21 @@ mod tests {
         assert!(is_newer_version("0.3.9", "1.0.0"));
         assert!(!is_newer_version("0.3.0", "v0.3.0"));
         assert!(!is_newer_version("0.4.0", "v0.3.9"));
+    }
+
+    #[test]
+    fn parses_github_release_with_null_body() {
+        let json = r#"{
+            "tag_name": "v0.3.1",
+            "html_url": null,
+            "body": null,
+            "assets": [
+                {"name": "atk-status-linux-x86_64", "browser_download_url": "https://example.com/linux"}
+            ]
+        }"#;
+        let parsed: GhRelease = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.tag_name, "v0.3.1");
+        assert!(parsed.body.is_none());
+        assert_eq!(parsed.assets.len(), 1);
     }
 }

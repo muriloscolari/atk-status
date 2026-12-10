@@ -740,6 +740,7 @@ impl SettingsApp {
         let mut dirty = false;
 
         card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.label(
                 RichText::new("Atualização Automática (GitHub Releases)")
                     .size(14.5)
@@ -827,6 +828,7 @@ impl SettingsApp {
         ui.add_space(10.0);
 
         card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.label(
                 RichText::new("Instalação & Arquivos")
                     .size(14.5)
@@ -1047,6 +1049,7 @@ pub fn run_settings_gui(config: AppConfig) -> Result<(), String> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_app_id("atk-status")
             .with_title("ATK Status — Configurações")
             .with_inner_size([740.0, 560.0])
             .with_min_inner_size([620.0, 460.0])
