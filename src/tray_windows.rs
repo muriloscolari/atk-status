@@ -1,0 +1,336 @@
+use crate::config::{AppConfig, ColorRgb, IconStyle, PRESET_COLORS};
+use crate::icon::{render_color_swatch_rgba, SWATCH_SIZE, WINDOWS_ICON_SIZE};
+use crate::platform::{is_autostart_enabled, pick_custom_color, set_autostart};
+use crate::protocol::MouseState;
+use crate::ui_shared::{
+    format_battery_row, format_device_header, format_tooltip, open_config_folder,
+    render_state_icon_rgba,
+};
+use crate::worker::{spawn_hid_worker, WorkerCommand};
+use std::sync::mpsc::Sender;
+use tray_icon::menu::{
+    CheckMenuItem, Icon as MenuIcon, IconMenuItem, Menu, MenuEvent, MenuId, MenuItem,
+    PredefinedMenuItem, Submenu,
+};
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use winit::application::ApplicationHandler;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::window::WindowId;
+
+#[derive(Debug)]
+enum UserEvent {
+    MouseUpdated(MouseState),
+    MenuAction(MenuEvent),
+    CustomColorPicked { profile: u8, color: ColorRgb },
+}
+
+struct MenuHandles {
+    menu: Menu,
+    profile_ids: Vec<(u8, MenuId)>,
+    color_ids: Vec<(String, MenuId)>,
+    custom_color_id: MenuId,
+    style_mouse_id: MenuId,
+    style_minimal_id: MenuId,
+    toggle_ring_id: MenuId,
+    autostart_id: MenuId,
+    open_cfg_id: MenuId,
+    refresh_id: MenuId,
+    quit_id: MenuId,
+}
+
+fn swatch_menu_icon(color: ColorRgb, selected: bool) -> Option<MenuIcon> {
+    let rgba = render_color_swatch_rgba(color, selected);
+    MenuIcon::from_rgba(rgba, SWATCH_SIZE, SWATCH_SIZE).ok()
+}
+
+fn build_menu(config: &AppConfig, state: &MouseState, autostart: bool) -> MenuHandles {
+    let menu = Menu::new();
+
+    let header = MenuItem::new(format_device_header(state), false, None);
+    let battery = MenuItem::new(format_battery_row(state), false, None);
+    let _ = menu.append(&header);
+    let _ = menu.append(&battery);
+    let _ = menu.append(&PredefinedMenuItem::separator());
+
+    let profile_count = config.profiles.len().max(4);
+    let mut profile_ids = Vec::with_capacity(profile_count);
+    for i in 0..profile_count {
+        let idx = i as u8;
+        let is_active = state.profile == Some(idx);
+        let color = config.profile_color(idx);
+        let name = config.profile_name(idx);
+        let label = if is_active {
+            format!("{name}  •  Ativo")
+        } else {
+            name
+        };
+        let item = IconMenuItem::new(
+            label,
+            state.connected,
+            swatch_menu_icon(color, is_active),
+            None,
+        );
+        profile_ids.push((idx, item.id().clone()));
+        let _ = menu.append(&item);
+    }
+
+    let _ = menu.append(&PredefinedMenuItem::separator());
+
+    // Color customization submenu
+    let active_idx = state.profile.unwrap_or(0);
+    let active_color = config.profile_color(active_idx);
+    let active_hex = active_color.to_hex();
+    let color_submenu = Submenu::new(
+        format!("Cor do {}", config.profile_name(active_idx)),
+        true,
+    );
+    let mut color_ids = Vec::new();
+    for &(name, hex) in PRESET_COLORS {
+        let rgb = ColorRgb::from_hex(hex).unwrap_or(active_color);
+        let selected = active_hex.eq_ignore_ascii_case(hex);
+        let item = IconMenuItem::new(name, true, swatch_menu_icon(rgb, selected), None);
+        color_ids.push((hex.to_string(), item.id().clone()));
+        let _ = color_submenu.append(&item);
+    }
+    let _ = color_submenu.append(&PredefinedMenuItem::separator());
+    let custom_color = MenuItem::new("Escolher cor personalizada...", true, None);
+    let custom_color_id = custom_color.id().clone();
+    let _ = color_submenu.append(&custom_color);
+    let _ = menu.append(&color_submenu);
+
+    // Appearance & preferences submenu
+    let prefs_submenu = Submenu::new("Aparência e preferências", true);
+    let style_mouse = CheckMenuItem::new(
+        "Ícone: Mouse ATK + Anel de Bateria",
+        true,
+        config.icon_style == IconStyle::MouseRing,
+        None,
+    );
+    let style_mouse_id = style_mouse.id().clone();
+    let style_minimal = CheckMenuItem::new(
+        "Ícone: Badge Minimalista",
+        true,
+        config.icon_style == IconStyle::MinimalBadge,
+        None,
+    );
+    let style_minimal_id = style_minimal.id().clone();
+    let _ = prefs_submenu.append(&style_mouse);
+    let _ = prefs_submenu.append(&style_minimal);
+    let _ = prefs_submenu.append(&PredefinedMenuItem::separator());
+
+    let toggle_ring = CheckMenuItem::new(
+        "Anel de bateria no ícone",
+        true,
+        config.show_battery_ring,
+        None,
+    );
+    let toggle_ring_id = toggle_ring.id().clone();
+    let _ = prefs_submenu.append(&toggle_ring);
+
+    let autostart_item = CheckMenuItem::new("Iniciar com o Windows", true, autostart, None);
+    let autostart_id = autostart_item.id().clone();
+    let _ = prefs_submenu.append(&autostart_item);
+
+    let _ = prefs_submenu.append(&PredefinedMenuItem::separator());
+    let open_cfg = MenuItem::new("Abrir pasta de configuração", true, None);
+    let open_cfg_id = open_cfg.id().clone();
+    let _ = prefs_submenu.append(&open_cfg);
+    let _ = menu.append(&prefs_submenu);
+
+    let refresh = MenuItem::new("Atualizar agora", true, None);
+    let refresh_id = refresh.id().clone();
+    let _ = menu.append(&refresh);
+
+    let _ = menu.append(&PredefinedMenuItem::separator());
+
+    let quit = MenuItem::new("Sair", true, None);
+    let quit_id = quit.id().clone();
+    let _ = menu.append(&quit);
+
+    MenuHandles {
+        menu,
+        profile_ids,
+        color_ids,
+        custom_color_id,
+        style_mouse_id,
+        style_minimal_id,
+        toggle_ring_id,
+        autostart_id,
+        open_cfg_id,
+        refresh_id,
+        quit_id,
+    }
+}
+
+struct WindowsTrayApp {
+    config: AppConfig,
+    state: MouseState,
+    autostart: bool,
+    worker_tx: Sender<WorkerCommand>,
+    proxy: EventLoopProxy<UserEvent>,
+    tray_icon: Option<TrayIcon>,
+    handles: Option<MenuHandles>,
+}
+
+impl WindowsTrayApp {
+    fn sync_tray(&mut self) {
+        let rgba = render_state_icon_rgba(&self.config, &self.state, WINDOWS_ICON_SIZE);
+        let icon = Icon::from_rgba(rgba, WINDOWS_ICON_SIZE, WINDOWS_ICON_SIZE).ok();
+        let (title, desc) = format_tooltip(&self.config, &self.state);
+        let tooltip = format!("{title}\n{desc}");
+        let handles = build_menu(&self.config, &self.state, self.autostart);
+
+        if let Some(ref tray) = self.tray_icon {
+            if let Some(ic) = icon {
+                let _ = tray.set_icon(Some(ic));
+            }
+            let _ = tray.set_tooltip(Some(&tooltip));
+            tray.set_menu(Some(Box::new(handles.menu.clone())));
+        } else if let Some(ic) = icon {
+            if let Ok(tray) = TrayIconBuilder::new()
+                .with_menu(Box::new(handles.menu.clone()))
+                .with_tooltip(&tooltip)
+                .with_icon(ic)
+                .build()
+            {
+                self.tray_icon = Some(tray);
+            }
+        }
+        self.handles = Some(handles);
+    }
+}
+
+impl ApplicationHandler<UserEvent> for WindowsTrayApp {
+    fn resumed(&mut self, _event_loop: &ActiveEventLoop) {
+        if self.tray_icon.is_none() {
+            self.sync_tray();
+        }
+    }
+
+    fn window_event(&mut self, _event_loop: &ActiveEventLoop, _id: WindowId, _event: WindowEvent) {}
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::MouseUpdated(new_state) => {
+                self.state = new_state;
+                self.sync_tray();
+            }
+            UserEvent::CustomColorPicked { profile, color } => {
+                self.config.set_profile_color(profile, &color.to_hex());
+                let _ = self.config.save();
+                let _ = self
+                    .worker_tx
+                    .send(WorkerCommand::UpdateConfig(self.config.clone()));
+                self.sync_tray();
+            }
+            UserEvent::MenuAction(ev) => {
+                let Some(ref handles) = self.handles else {
+                    return;
+                };
+                if ev.id == handles.quit_id {
+                    let _ = self.worker_tx.send(WorkerCommand::Shutdown);
+                    event_loop.exit();
+                    return;
+                }
+                if ev.id == handles.refresh_id {
+                    let _ = self.worker_tx.send(WorkerCommand::RefreshNow);
+                    return;
+                }
+                if ev.id == handles.open_cfg_id {
+                    open_config_folder();
+                    return;
+                }
+                if ev.id == handles.custom_color_id {
+                    let p = self.state.profile.unwrap_or(0);
+                    let current = self.config.profile_color(p);
+                    let title = format!("Cor — {}", self.config.profile_name(p));
+                    let proxy = self.proxy.clone();
+                    std::thread::spawn(move || {
+                        if let Some(color) = pick_custom_color(current, &title) {
+                            let _ = proxy.send_event(UserEvent::CustomColorPicked {
+                                profile: p,
+                                color,
+                            });
+                        }
+                    });
+                    return;
+                }
+                if ev.id == handles.style_mouse_id {
+                    self.config.icon_style = IconStyle::MouseRing;
+                    let _ = self.config.save();
+                    self.sync_tray();
+                    return;
+                }
+                if ev.id == handles.style_minimal_id {
+                    self.config.icon_style = IconStyle::MinimalBadge;
+                    let _ = self.config.save();
+                    self.sync_tray();
+                    return;
+                }
+                if ev.id == handles.toggle_ring_id {
+                    self.config.show_battery_ring = !self.config.show_battery_ring;
+                    let _ = self.config.save();
+                    self.sync_tray();
+                    return;
+                }
+                if ev.id == handles.autostart_id {
+                    let target = !self.autostart;
+                    if set_autostart(target).is_ok() {
+                        self.autostart = target;
+                        self.sync_tray();
+                    }
+                    return;
+                }
+                if let Some(&(idx, _)) = handles
+                    .profile_ids
+                    .iter()
+                    .find(|(_, id)| id == &ev.id)
+                {
+                    let _ = self.worker_tx.send(WorkerCommand::SetProfile(idx));
+                    return;
+                }
+                if let Some((hex, _)) = handles.color_ids.iter().find(|(_, id)| id == &ev.id) {
+                    let p = self.state.profile.unwrap_or(0);
+                    self.config.set_profile_color(p, hex);
+                    let _ = self.config.save();
+                    let _ = self
+                        .worker_tx
+                        .send(WorkerCommand::UpdateConfig(self.config.clone()));
+                    self.sync_tray();
+                }
+            }
+        }
+    }
+}
+
+pub fn run(config: AppConfig) -> Result<(), String> {
+    let event_loop = EventLoop::<UserEvent>::with_user_event()
+        .build()
+        .map_err(|e| format!("Falha ao criar event loop: {e}"))?;
+    event_loop.set_control_flow(ControlFlow::Wait);
+
+    let proxy_hid = event_loop.create_proxy();
+    let worker_tx = spawn_hid_worker(config.clone(), move |state| {
+        let _ = proxy_hid.send_event(UserEvent::MouseUpdated(state));
+    });
+
+    let proxy_menu = event_loop.create_proxy();
+    MenuEvent::set_event_handler(Some(move |ev| {
+        let _ = proxy_menu.send_event(UserEvent::MenuAction(ev));
+    }));
+
+    let mut app = WindowsTrayApp {
+        config,
+        state: MouseState::default(),
+        autostart: is_autostart_enabled(),
+        worker_tx,
+        proxy: event_loop.create_proxy(),
+        tray_icon: None,
+        handles: None,
+    };
+
+    event_loop
+        .run_app(&mut app)
+        .map_err(|e| format!("Erro no event loop: {e}"))
+}
