@@ -1,10 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
+mod detector;
+mod gui;
 mod icon;
 mod platform;
 mod protocol;
 mod ui_shared;
+mod updater;
 mod worker;
 
 #[cfg(target_os = "linux")]
@@ -61,6 +64,31 @@ fn run_probe(config: &AppConfig) -> Result<(), String> {
         );
     } else {
         println!("Mouse em repouso (sleep). Mova o mouse e tente novamente.");
+    }
+
+    let procs = detector::list_running_processes();
+    let games: Vec<&str> = procs
+        .iter()
+        .filter(|p| p.is_auto_game)
+        .map(|p| p.name.as_str())
+        .collect();
+    println!(
+        "\nProcessos escaneados: {} (jogos auto-detectados: {:?})",
+        procs.len(),
+        games
+    );
+    if let Some(m) = detector::evaluate_rules(config, &procs) {
+        println!(
+            "Regra ativa: {} -> Perfil {} (custom={})",
+            m.display_name,
+            m.target_profile + 1,
+            m.is_custom_rule
+        );
+    } else {
+        println!(
+            "Nenhuma regra/jogo ativo -> Perfil Desktop ({})",
+            config.desktop_profile + 1
+        );
     }
 
     Ok(())
@@ -157,6 +185,29 @@ fn render_previews(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn render_app_ico(out_path: &Path) -> Result<(), String> {
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
+    }
+    let ico = icon::render_tray_ico(
+        IconStyle::MouseRing,
+        ColorRgb::new(59, 130, 246),
+        '1',
+        true,
+        false,
+        Some(BatteryInfo {
+            level: 90,
+            charging: false,
+            voltage_mv: 4100,
+        }),
+        true,
+        &[16, 24, 32, 48, 64, 128, 256],
+    )?;
+    std::fs::write(out_path, ico).map_err(|e| format!("write ico: {e}"))?;
+    println!("ICO gerado em {}", out_path.display());
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 fn attach_parent_console() {
     use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
@@ -169,10 +220,46 @@ fn main() {
     let config = AppConfig::load();
     let args: Vec<String> = std::env::args().collect();
 
+    if args.iter().any(|a| a == "--settings") {
+        if let Err(e) = gui::run_settings_gui(config) {
+            eprintln!("[atk-status] {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if args.iter().any(|a| a == "--probe") {
         #[cfg(target_os = "windows")]
         attach_parent_console();
         if let Err(e) = run_probe(&config) {
+            eprintln!("Erro: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if args.iter().any(|a| a == "--check-update") {
+        #[cfg(target_os = "windows")]
+        attach_parent_console();
+        match updater::check_for_update() {
+            Ok(Some(info)) => println!("Atualização disponível: v{} ({})", info.version, info.asset_name),
+            Ok(None) => println!("ATK Status v{} já está atualizado.", updater::CURRENT_VERSION),
+            Err(e) => {
+                eprintln!("Erro: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--render-ico") {
+        #[cfg(target_os = "windows")]
+        attach_parent_console();
+        let out = args
+            .get(pos + 1)
+            .map(Path::new)
+            .unwrap_or_else(|| Path::new("atk-status.ico"));
+        if let Err(e) = render_app_ico(out) {
             eprintln!("Erro: {e}");
             std::process::exit(1);
         }

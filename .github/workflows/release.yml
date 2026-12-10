@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -14,8 +15,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install HID/udev dependencies
-        run: sudo apt-get update && sudo apt-get install -y libudev-dev libhidapi-dev pkg-config
+      - name: Install Linux GUI/HID dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libudev-dev libhidapi-dev pkg-config libwayland-dev libxkbcommon-dev libgl1-mesa-dev libegl1-mesa-dev
       - name: Build release
         run: cargo build --release
       - name: Prepare artifact
@@ -32,15 +35,32 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Build release
         run: cargo build --release
-      - name: Prepare artifact
+      - name: Generate multi-DPI application icon
+        run: .\target\release\atk-status.exe --render-ico installer\windows\atk-status.ico
+      - name: Prepare portable artifact
         run: copy target\release\atk-status.exe atk-status-windows-x86_64.exe
+      - name: Build Windows Setup Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}".TrimStart("v")
+          if (-not $version -or $version -eq "main") { $version = "0.3.0" }
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $env:Path += ";C:\Program Files (x86)\Inno Setup 6"
+          }
+          iscc /DMyAppVersion="$version" /DMyAppExePath="..\..\target\release\atk-status.exe" installer\windows\atk-status.iss
+          Copy-Item dist\ATK-Status-Setup.exe ATK-Status-Setup.exe
       - uses: actions/upload-artifact@v4
         with:
-          name: atk-status-windows-x86_64.exe
-          path: atk-status-windows-x86_64.exe
+          name: atk-status-windows
+          path: |
+            atk-status-windows-x86_64.exe
+            ATK-Status-Setup.exe
 
   release:
     needs: [build-linux, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -51,3 +71,4 @@ jobs:
           files: |
             atk-status-linux-x86_64
             atk-status-windows-x86_64.exe
+            ATK-Status-Setup.exe

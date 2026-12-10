@@ -63,6 +63,7 @@ pub struct MouseState {
     pub pid: u16,
     pub profile: Option<u8>,
     pub battery: Option<BatteryInfo>,
+    pub active_auto_app: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]

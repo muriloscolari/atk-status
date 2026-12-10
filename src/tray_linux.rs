@@ -1,15 +1,15 @@
 use crate::config::{AppConfig, ColorRgb, IconStyle, PRESET_COLORS};
 use crate::icon::{render_color_swatch_png, MULTI_DPI_SIZES, TOOLTIP_ICON_SIZE};
 use crate::platform::{
-    is_autostart_enabled, notify_low_battery, pick_custom_color, prompt_rename_profile,
-    set_autostart, show_kde_osd,
+    is_autostart_enabled, launch_settings_window, notify_info, notify_low_battery,
+    pick_custom_color, prompt_rename_profile, set_autostart, show_kde_osd,
 };
 use crate::protocol::MouseState;
 use crate::ui_shared::{
     battery_breeze_icon, format_battery_row, format_device_header, format_osd_text, format_tooltip,
     open_config_folder, render_state_icon_argb32,
 };
-use crate::worker::{spawn_hid_worker, WorkerCommand};
+use crate::worker::{spawn_hid_worker, WorkerCommand, WorkerEvent};
 use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::{CheckmarkItem, RadioGroup, RadioItem, StandardItem, SubMenu};
 use ksni::{Category, Icon, MenuItem, Status, ToolTip, Tray};
@@ -77,7 +77,6 @@ impl AtkTray {
         self.state = new_state;
         self.refresh_icons();
 
-        // Show native KDE Plasma OSD when switching profile after initial sync
         if self.config.show_osd && prev_connected && self.state.connected {
             if let (Some(old_p), Some(new_p)) = (prev_profile, self.state.profile) {
                 if old_p != new_p {
@@ -87,7 +86,6 @@ impl AtkTray {
             }
         }
 
-        // One-shot low battery notification
         if let Some(bat) = self.state.battery {
             if bat.charging || bat.level > 20 {
                 self.low_battery_notified = false;
@@ -99,6 +97,12 @@ impl AtkTray {
                 notify_low_battery(bat.level);
             }
         }
+    }
+
+    fn apply_reloaded_config(&mut self, new_cfg: AppConfig) {
+        self.config = new_cfg;
+        self.autostart = is_autostart_enabled();
+        self.refresh_icons();
     }
 }
 
@@ -145,7 +149,7 @@ impl Tray for AtkTray {
         if !self.state.connected {
             return;
         }
-        let count = self.config.profiles.len().max(4) as u8;
+        let count = self.config.profile_count() as u8;
         let next = (self.active_profile() + 1) % count;
         let _ = self.worker_tx.send(WorkerCommand::SetProfile(next));
     }
@@ -166,8 +170,19 @@ impl Tray for AtkTray {
         });
 
         let active_idx = self.active_profile();
-        let profile_count = self.config.profiles.len().max(4);
-        let mut items: Vec<MenuItem<Self>> = vec![header, battery_row, MenuItem::Separator];
+        let profile_count = self.config.profile_count();
+        let mut items: Vec<MenuItem<Self>> = vec![header, battery_row];
+
+        if let Some(ref app_name) = self.state.active_auto_app {
+            items.push(MenuItem::Standard(StandardItem {
+                label: format!("Modo auto ativo: {app_name}"),
+                icon_name: "applications-games".into(),
+                enabled: false,
+                ..Default::default()
+            }));
+        }
+
+        items.push(MenuItem::Separator);
 
         // Profile selector items with crisp colored circular swatch PNGs
         for i in 0..profile_count {
@@ -175,10 +190,22 @@ impl Tray for AtkTray {
             let is_active = self.state.profile == Some(idx);
             let color = self.config.profile_color(idx);
             let name = self.config.profile_name(idx);
-            let label = if is_active {
-                format!("{name}  •  Ativo")
+            let mut tags = Vec::new();
+            if self.config.desktop_profile == idx {
+                tags.push("Desktop");
+            }
+            if self.config.game_profile == idx {
+                tags.push("Games");
+            }
+            let tag_str = if tags.is_empty() {
+                String::new()
             } else {
-                name
+                format!(" [{}]", tags.join("/"))
+            };
+            let label = if is_active {
+                format!("{name}{tag_str}  •  Ativo")
+            } else {
+                format!("{name}{tag_str}")
             };
             items.push(MenuItem::Standard(StandardItem {
                 label,
@@ -193,7 +220,29 @@ impl Tray for AtkTray {
 
         items.push(MenuItem::Separator);
 
-        // Customize current profile submenu (preset swatches + native KDE color picker + rename)
+        items.push(MenuItem::Standard(StandardItem {
+            label: "Configurações (Jogos, Perfis e Updates)...".into(),
+            icon_name: "configure".into(),
+            activate: Box::new(|_this: &mut Self| {
+                launch_settings_window();
+            }),
+            ..Default::default()
+        }));
+
+        items.push(MenuItem::Checkmark(CheckmarkItem {
+            label: "Troca automática para jogos".into(),
+            checked: self.config.auto_switch_enabled,
+            activate: Box::new(|this: &mut Self| {
+                this.config.auto_switch_enabled = !this.config.auto_switch_enabled;
+                let _ = this.config.save();
+                let _ = this
+                    .worker_tx
+                    .send(WorkerCommand::UpdateConfig(this.config.clone()));
+            }),
+            ..Default::default()
+        }));
+
+        // Customize current profile submenu
         let active_color = self.config.profile_color(active_idx);
         let active_hex = active_color.to_hex();
         let mut color_submenu_items: Vec<MenuItem<Self>> = PRESET_COLORS
@@ -337,6 +386,18 @@ impl Tray for AtkTray {
                 ..Default::default()
             }),
             MenuItem::Checkmark(CheckmarkItem {
+                label: "Atualização automática (GitHub)".into(),
+                checked: self.config.auto_update,
+                activate: Box::new(|this: &mut Self| {
+                    this.config.auto_update = !this.config.auto_update;
+                    let _ = this.config.save();
+                    let _ = this
+                        .worker_tx
+                        .send(WorkerCommand::UpdateConfig(this.config.clone()));
+                }),
+                ..Default::default()
+            }),
+            MenuItem::Checkmark(CheckmarkItem {
                 label: "Iniciar com o sistema".into(),
                 checked: self.autostart,
                 activate: Box::new(|this: &mut Self| {
@@ -349,6 +410,14 @@ impl Tray for AtkTray {
             }),
             MenuItem::Separator,
             MenuItem::Standard(StandardItem {
+                label: "Verificar atualizações agora".into(),
+                icon_name: "system-software-update".into(),
+                activate: Box::new(|this: &mut Self| {
+                    let _ = this.worker_tx.send(WorkerCommand::CheckUpdateNow);
+                }),
+                ..Default::default()
+            }),
+            MenuItem::Standard(StandardItem {
                 label: "Abrir pasta de configuração".into(),
                 icon_name: "document-edit".into(),
                 activate: Box::new(|_this: &mut Self| {
@@ -360,7 +429,7 @@ impl Tray for AtkTray {
 
         items.push(MenuItem::SubMenu(SubMenu {
             label: "Aparência e preferências".into(),
-            icon_name: "configure".into(),
+            icon_name: "preferences-system".into(),
             submenu: prefs_submenu,
             ..Default::default()
         }));
@@ -403,10 +472,27 @@ pub fn run(config: AppConfig) -> Result<(), String> {
         .map_err(|e| format!("Falha ao registrar StatusNotifierItem no KDE/D-Bus: {e}"))?;
 
     let handle_for_worker = handle.clone();
-    let worker_tx = spawn_hid_worker(config, move |new_state| {
-        let _ = handle_for_worker.update(move |tray: &mut AtkTray| {
-            tray.apply_mouse_update(new_state);
-        });
+    let quit_for_worker = Arc::clone(&quit_signal);
+    let worker_tx = spawn_hid_worker(config, move |ev| match ev {
+        WorkerEvent::MouseUpdated(new_state) => {
+            let _ = handle_for_worker.update(move |tray: &mut AtkTray| {
+                tray.apply_mouse_update(new_state);
+            });
+        }
+        WorkerEvent::ConfigReloaded(new_cfg) => {
+            let _ = handle_for_worker.update(move |tray: &mut AtkTray| {
+                tray.apply_reloaded_config(new_cfg);
+            });
+        }
+        WorkerEvent::UpdateStatus(msg) => {
+            notify_info("ATK Status — Atualização", &msg);
+        }
+        WorkerEvent::ExitForUpdate => {
+            let (lock, cvar) = &*quit_for_worker;
+            let mut done = lock.lock().unwrap();
+            *done = true;
+            cvar.notify_all();
+        }
     });
 
     let worker_tx_clone = worker_tx.clone();
@@ -416,7 +502,6 @@ pub fn run(config: AppConfig) -> Result<(), String> {
         tray.handle = Some(handle_for_tray);
     });
 
-    // Block on Condvar until user clicks Quit (0% CPU idle)
     let (lock, cvar) = &*quit_signal;
     let mut done = lock.lock().unwrap();
     while !*done {

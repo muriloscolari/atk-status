@@ -121,6 +121,28 @@ pub fn notify_low_battery(level: u8) {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub fn notify_info(title: &str, body: &str) {
+    let res = Command::new("notify-send")
+        .args(["-a", "ATK Status", "-i", "input-mouse", "-u", "normal", title, body])
+        .spawn();
+    if res.is_err() {
+        let _ = Command::new("kdialog")
+            .args(["--title", title, "--passivepopup", body, "6"])
+            .spawn();
+    }
+}
+
+pub fn launch_settings_window() {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe)
+            .arg("--settings")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+}
+
 // ============================================================================
 // Windows native implementations (Win32 Registry & ChooseColorW)
 // ============================================================================
@@ -364,4 +386,29 @@ pub fn pick_custom_color(current: ColorRgb, _title: &str) -> Option<ColorRgb> {
         }
     }
     None
+}
+
+#[cfg(target_os = "windows")]
+pub fn shell_execute_windows(verb: &str, file: &str, params: &str) -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let v = to_wide_null(verb);
+    let f = to_wide_null(file);
+    let p = to_wide_null(params);
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            v.as_ptr(),
+            f.as_ptr(),
+            p.as_ptr(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        ) as isize
+    };
+    if rc > 32 {
+        Ok(())
+    } else {
+        Err(format!("ShellExecuteW falhou (código {rc})"))
+    }
 }

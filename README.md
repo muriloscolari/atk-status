@@ -1,35 +1,45 @@
 # ATK Status
 
-Monitor leve e nativo de bandeja (systray) em **Rust** para o mouse **ATK A9 Ultra Max 2.0** (e receptor **8K Nano Dongle-L**) via protocolo HID **COMPX**, com suporte a **Linux (KDE Plasma / StatusNotifierItem)** e **Windows**.
+Monitor nativo e ultraleve de bandeja (systray) em **Rust** para o mouse **ATK A9 Ultra Max 2.0** (e receptor **8K Nano Dongle-L**) via protocolo HID **COMPX**, com suporte a **Linux (KDE Plasma / StatusNotifierItem)** e **Windows**, troca automática de perfil para jogos/aplicativos, interface de configuração sob demanda e auto-update via GitHub Releases.
 
-## Instalação rápida no Linux
+## Instalação
 
-Rode apenas este comando no terminal — ele baixa o binário, configura a permissão USB (`udev`), ativa o início automático e já abre o ícone na bandeja:
+### Windows (Recomendado — Instalador Setup)
+1. Baixe **`ATK-Status-Setup.exe`** na aba [Releases](https://github.com/muriloscolari/atk-status/releases/latest).
+2. Execute o instalador: instala por padrão em `C:\Program Files\ATK Status` (você pode escolher outra pasta), cria atalhos no Menu Iniciar e permite ativar o início com o Windows.
+3. Atualizações futuras são baixadas e instaladas automaticamente pelo próprio aplicativo (ou reexecutando o Setup).
+
+*(Também disponibilizamos o executável portátil `atk-status-windows-x86_64.exe` nas releases.)*
+
+### Linux (Instalador / Atualizador automático)
+Rode o comando abaixo — ele permite escolher a pasta de instalação (padrão `/opt/atk-status`, ou `~/.local/bin`), detecta instalações existentes para atualizar, configura a regra `udev`, cria os atalhos/autostart no KDE e inicia na bandeja:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/muriloscolari/atk-status/main/install.sh | bash
 ```
 
-## Windows
-
-Baixe o arquivo `atk-status-windows-x86_64.exe` na aba [Releases](https://github.com/muriloscolari/atk-status/releases/latest) e execute diretamente (você pode ativar **Iniciar com o Windows** pelo próprio menu do ícone).
+*(Para instalar sem perguntas em uma pasta específica: `curl -fsSL ... | bash -s -- --dir ~/.local/bin --yes`)*
 
 ## Recursos
 
-- **Ícones vetoriais multi-DPI** (`resvg` + `tiny-skia`) em dois estilos:
-  - *Mouse ATK + Anel de Bateria* (silhueta na cor do perfil ativo + anel circular de bateria + badge de perfil / carregamento / sleep)
-  - *Badge Minimalista*
-- **Cores e nomes por perfil:** 9 cores predefinidas com swatches no menu + seletor de cor personalizado nativo (`kdialog` no KDE / `ChooseColorW` no Windows) + edição via `config.toml`.
-- **Integração nativa com KDE Plasma:** `StatusNotifierItem` via D-Bus (`ksni`), ícones Breeze, OSD nativo ao trocar de perfil, alerta de bateria baixa e autostart.
-- **Conexão cabeada e sem fio (2.4G):** detecta automaticamente o dongle `0x373B:0x11FE` e os modos cabeadas/tri-mode (`0x11DD`, `0x11F2`, `0x126F`, `0x1270`), evitando conflito com outros dispositivos `0x373B`.
-- **Levíssimo:** ~6–7 MB de RAM e próximo de 0% de CPU em idle.
+- **Troca automática entre "Perfil para Games" e "Perfil para Desktop":**
+  - Detecta jogos automaticamente (Steam, Epic Games, Riot, Xbox/GOG/EA/Ubisoft, Lutris, Heroic, Wine/Proton, Unreal Engine e títulos populares).
+  - Mantém o perfil de jogos no Alt+Tab e volta automaticamente para o **Perfil para Desktop** ao fechar o jogo.
+  - Permite adicionar **qualquer jogo ou programa aberto no sistema** (ou digitar o nome do executável) com um perfil específico dedicado (ex.: Perfil 3 para Blender, Perfil 2 para CS2).
+- **GUI de configurações limpa e sob demanda (`--settings`):**
+  - Abre como subprocesso apenas quando solicitada — **0 MB extras de RAM** no processo da bandeja em idle.
+  - Edite perfis, cores (RGB/HSV + presets), regras de jogos/programas abertos no momento e atualizações em tempo real.
+- **Auto-update integrado (GitHub Releases):**
+  - Verifica e instala automaticamente novas versões lançadas no GitHub (configurável na GUI ou menu da tray).
+- **Ícones vetoriais multi-DPI** (`resvg` + `tiny-skia`):
+  - *Mouse ATK + Anel de Bateria* ou *Badge Minimalista*, com renderização nativa `StatusNotifierItem` no KDE e dark mode + PNG-in-ICO no Windows.
+- **Levíssimo:** ~7 MB de RAM e ~0% de CPU em idle.
 
-## Compilação manual (opcional)
+## Comandos úteis
 
 ```bash
-# Linux
-cargo build --release
-
-# Windows (cross-compile via mingw-w64)
-cargo build --release --target x86_64-pc-windows-gnu
+atk-status                 # Inicia o ícone na bandeja
+atk-status --settings      # Abre a janela de configurações
+atk-status --probe         # Diagnóstico do mouse/dongle e detecção de jogos
+atk-status --check-update  # Verifica se há nova versão no GitHub
 ```

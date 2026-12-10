@@ -121,7 +121,11 @@ pub fn format_tooltip(config: &AppConfig, state: &MouseState) -> (String, String
     };
 
     let title = format!("ATK A9 Ultra Max 2.0 — {profile_text}");
-    let desc = format!("{battery_text}\nConexão: {mode_text}");
+    let auto_line = match &state.active_auto_app {
+        Some(app) => format!("\nModo auto: {app}"),
+        None => String::new(),
+    };
+    let desc = format!("{battery_text}\nConexão: {mode_text}{auto_line}");
     (title, desc)
 }
 

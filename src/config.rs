@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColorRgb {
@@ -68,13 +69,32 @@ pub enum IconStyle {
     MinimalBadge,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileConfig {
     pub name: String,
     pub color: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Custom rule binding a running process/executable name to a specific mouse profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppRule {
+    /// Executable or process name matched case-insensitively (e.g. `cs2.exe`, `blender`, `valorant`).
+    pub process_name: String,
+    /// Optional friendly label shown in UI.
+    #[serde(default)]
+    pub display_name: String,
+    /// Target profile index (`None` = use global `game_profile`, `Some(idx)` = specific profile).
+    #[serde(default)]
+    pub profile: Option<u8>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub battery_poll_secs: u64,
@@ -82,6 +102,15 @@ pub struct AppConfig {
     pub show_battery_ring: bool,
     pub show_osd: bool,
     pub low_battery_notify: bool,
+    pub auto_update: bool,
+    pub auto_switch_enabled: bool,
+    pub auto_detect_games: bool,
+    /// Default profile index restored when no games/rules are running (0 = Perfil 1).
+    pub desktop_profile: u8,
+    /// Default profile index activated when an auto-detected game is running (1 = Perfil 2).
+    pub game_profile: u8,
+    pub app_rules: Vec<AppRule>,
+    pub ignored_processes: Vec<String>,
     pub custom_pids: Vec<u16>,
     pub profiles: Vec<ProfileConfig>,
 }
@@ -94,6 +123,13 @@ impl Default for AppConfig {
             show_battery_ring: true,
             show_osd: true,
             low_battery_notify: true,
+            auto_update: true,
+            auto_switch_enabled: true,
+            auto_detect_games: true,
+            desktop_profile: 0,
+            game_profile: 1,
+            app_rules: Vec::new(),
+            ignored_processes: Vec::new(),
             custom_pids: Vec::new(),
             profiles: vec![
                 ProfileConfig {
@@ -128,6 +164,10 @@ impl AppConfig {
         Self::config_dir().join("config.toml")
     }
 
+    pub fn config_mtime() -> Option<SystemTime> {
+        fs::metadata(Self::config_path()).ok()?.modified().ok()
+    }
+
     pub fn load() -> Self {
         let path = Self::config_path();
         match fs::read_to_string(&path) {
@@ -145,7 +185,14 @@ impl AppConfig {
         fs::create_dir_all(&dir).map_err(|e| format!("Failed to create config dir: {e}"))?;
         let data =
             toml::to_string_pretty(self).map_err(|e| format!("Failed to serialize config: {e}"))?;
-        fs::write(Self::config_path(), data).map_err(|e| format!("Failed to write config: {e}"))
+        let target = Self::config_path();
+        let tmp = dir.join("config.toml.tmp");
+        fs::write(&tmp, data).map_err(|e| format!("Failed to write temp config: {e}"))?;
+        fs::rename(&tmp, &target).or_else(|_| {
+            let content = fs::read(&tmp).map_err(|e| format!("read tmp: {e}"))?;
+            let _ = fs::remove_file(&tmp);
+            fs::write(&target, content).map_err(|e| format!("Failed to write config: {e}"))
+        })
     }
 
     pub fn profile_color(&self, profile_idx: u8) -> ColorRgb {
@@ -186,13 +233,16 @@ impl AppConfig {
         self.profiles[profile_idx as usize].color = hex.to_string();
     }
 
-    #[allow(dead_code)]
     pub fn set_profile_name(&mut self, profile_idx: u8, name: String) {
         self.ensure_profile_slot(profile_idx);
         let trimmed = name.trim();
         if !trimmed.is_empty() {
             self.profiles[profile_idx as usize].name = trimmed.to_string();
         }
+    }
+
+    pub fn profile_count(&self) -> usize {
+        self.profiles.len().max(4)
     }
 }
 
@@ -206,5 +256,21 @@ mod tests {
         assert_eq!(c, ColorRgb::new(59, 130, 246));
         assert_eq!(c.to_hex(), "#3B82F6");
         assert!(ColorRgb::from_hex("invalid").is_none());
+    }
+
+    #[test]
+    fn config_roundtrip_with_rules() {
+        let mut cfg = AppConfig::default();
+        cfg.desktop_profile = 0;
+        cfg.game_profile = 2;
+        cfg.app_rules.push(AppRule {
+            process_name: "cs2.exe".into(),
+            display_name: "Counter-Strike 2".into(),
+            profile: Some(1),
+            enabled: true,
+        });
+        let raw = toml::to_string_pretty(&cfg).unwrap();
+        let parsed: AppConfig = toml::from_str(&raw).unwrap();
+        assert_eq!(parsed, cfg);
     }
 }

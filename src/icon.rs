@@ -63,7 +63,6 @@ fn render_svg_to_pixmap(svg: &str, size: u32) -> Pixmap {
 }
 
 /// Convert `tiny_skia::Pixmap` (premultiplied RGBA) to unpremultiplied RGBA8888.
-#[cfg(any(target_os = "windows", test))]
 fn pixmap_to_straight_rgba(pixmap: &Pixmap) -> Vec<u8> {
     let mut out = Vec::with_capacity(pixmap.data().len());
     for px in pixmap.pixels() {
@@ -454,7 +453,6 @@ pub fn build_tray_svg_for_size(
     }
 }
 
-#[cfg(any(target_os = "windows", test))]
 pub fn render_tray_rgba(
     style: IconStyle,
     color: ColorRgb,
@@ -530,7 +528,6 @@ pub fn render_tray_png(
 
 /// Pack multiple PNG-encoded 32-bit ARGB icon frames into a Windows `.ico` container.
 /// Windows Vista+ natively decodes PNG-in-ICO with full 32-bit alpha and zero AND-mask corruption.
-#[cfg(any(target_os = "windows", test))]
 pub fn encode_ico_from_pngs(entries: &[(u32, Vec<u8>)]) -> Vec<u8> {
     let count = entries.len() as u16;
     let header_size = 6usize + (entries.len() * 16);
@@ -562,7 +559,6 @@ pub fn encode_ico_from_pngs(entries: &[(u32, Vec<u8>)]) -> Vec<u8> {
     out
 }
 
-#[cfg(any(target_os = "windows", test))]
 pub fn render_tray_ico(
     style: IconStyle,
     color: ColorRgb,

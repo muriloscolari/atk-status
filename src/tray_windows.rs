@@ -2,14 +2,14 @@ use crate::config::{AppConfig, ColorRgb, IconStyle, PRESET_COLORS};
 use crate::icon::{render_color_swatch_rgba, SWATCH_SIZE};
 use crate::platform::{
     apply_dark_mode_to_tray_windows, enable_windows_dark_menus, is_autostart_enabled,
-    pick_custom_color, set_autostart, windows_small_icon_size,
+    launch_settings_window, pick_custom_color, set_autostart, windows_small_icon_size,
 };
 use crate::protocol::MouseState;
 use crate::ui_shared::{
     format_battery_row, format_device_header, format_tooltip, open_config_folder,
     render_state_icon_ico, render_state_icon_rgba,
 };
-use crate::worker::{spawn_hid_worker, WorkerCommand};
+use crate::worker::{spawn_hid_worker, WorkerCommand, WorkerEvent};
 use std::sync::mpsc::Sender;
 use tray_icon::menu::{
     CheckMenuItem, Icon as MenuIcon, IconMenuItem, Menu, MenuEvent, MenuId, MenuItem,
@@ -24,6 +24,8 @@ use winit::window::WindowId;
 #[derive(Debug)]
 enum UserEvent {
     MouseUpdated(MouseState),
+    ConfigReloaded(AppConfig),
+    ExitForUpdate,
     MenuAction(MenuEvent),
     CustomColorPicked { profile: u8, color: ColorRgb },
 }
@@ -32,10 +34,14 @@ struct MenuHandles {
     menu: Menu,
     profile_ids: Vec<(u8, MenuId)>,
     color_ids: Vec<(String, MenuId)>,
+    settings_id: MenuId,
+    auto_switch_id: MenuId,
     custom_color_id: MenuId,
     style_mouse_id: MenuId,
     style_minimal_id: MenuId,
     toggle_ring_id: MenuId,
+    auto_update_id: MenuId,
+    check_update_id: MenuId,
     autostart_id: MenuId,
     open_cfg_id: MenuId,
     refresh_id: MenuId,
@@ -54,19 +60,35 @@ fn build_menu(config: &AppConfig, state: &MouseState, autostart: bool) -> MenuHa
     let battery = MenuItem::new(format_battery_row(state), false, None);
     let _ = menu.append(&header);
     let _ = menu.append(&battery);
+    if let Some(ref app_name) = state.active_auto_app {
+        let auto_row = MenuItem::new(format!("Modo auto ativo: {app_name}"), false, None);
+        let _ = menu.append(&auto_row);
+    }
     let _ = menu.append(&PredefinedMenuItem::separator());
 
-    let profile_count = config.profiles.len().max(4);
+    let profile_count = config.profile_count();
     let mut profile_ids = Vec::with_capacity(profile_count);
     for i in 0..profile_count {
         let idx = i as u8;
         let is_active = state.profile == Some(idx);
         let color = config.profile_color(idx);
         let name = config.profile_name(idx);
-        let label = if is_active {
-            format!("{name}  •  Ativo")
+        let mut tags = Vec::new();
+        if config.desktop_profile == idx {
+            tags.push("Desktop");
+        }
+        if config.game_profile == idx {
+            tags.push("Games");
+        }
+        let tag_str = if tags.is_empty() {
+            String::new()
         } else {
-            name
+            format!(" [{}]", tags.join("/"))
+        };
+        let label = if is_active {
+            format!("{name}{tag_str}  •  Ativo")
+        } else {
+            format!("{name}{tag_str}")
         };
         let item = IconMenuItem::new(
             label,
@@ -79,6 +101,19 @@ fn build_menu(config: &AppConfig, state: &MouseState, autostart: bool) -> MenuHa
     }
 
     let _ = menu.append(&PredefinedMenuItem::separator());
+
+    let settings_item = MenuItem::new("Configurações (Jogos, Perfis e Updates)...", true, None);
+    let settings_id = settings_item.id().clone();
+    let _ = menu.append(&settings_item);
+
+    let auto_switch_item = CheckMenuItem::new(
+        "Troca automática para jogos",
+        true,
+        config.auto_switch_enabled,
+        None,
+    );
+    let auto_switch_id = auto_switch_item.id().clone();
+    let _ = menu.append(&auto_switch_item);
 
     // Color customization submenu
     let active_idx = state.profile.unwrap_or(0);
@@ -131,11 +166,24 @@ fn build_menu(config: &AppConfig, state: &MouseState, autostart: bool) -> MenuHa
     let toggle_ring_id = toggle_ring.id().clone();
     let _ = prefs_submenu.append(&toggle_ring);
 
+    let auto_update_item = CheckMenuItem::new(
+        "Atualização automática (GitHub)",
+        true,
+        config.auto_update,
+        None,
+    );
+    let auto_update_id = auto_update_item.id().clone();
+    let _ = prefs_submenu.append(&auto_update_item);
+
     let autostart_item = CheckMenuItem::new("Iniciar com o Windows", true, autostart, None);
     let autostart_id = autostart_item.id().clone();
     let _ = prefs_submenu.append(&autostart_item);
 
     let _ = prefs_submenu.append(&PredefinedMenuItem::separator());
+    let check_update = MenuItem::new("Verificar atualizações agora", true, None);
+    let check_update_id = check_update.id().clone();
+    let _ = prefs_submenu.append(&check_update);
+
     let open_cfg = MenuItem::new("Abrir pasta de configuração", true, None);
     let open_cfg_id = open_cfg.id().clone();
     let _ = prefs_submenu.append(&open_cfg);
@@ -155,10 +203,14 @@ fn build_menu(config: &AppConfig, state: &MouseState, autostart: bool) -> MenuHa
         menu,
         profile_ids,
         color_ids,
+        settings_id,
+        auto_switch_id,
         custom_color_id,
         style_mouse_id,
         style_minimal_id,
         toggle_ring_id,
+        auto_update_id,
+        check_update_id,
         autostart_id,
         open_cfg_id,
         refresh_id,
@@ -244,6 +296,16 @@ impl ApplicationHandler<UserEvent> for WindowsTrayApp {
                 self.state = new_state;
                 self.sync_tray();
             }
+            UserEvent::ConfigReloaded(new_cfg) => {
+                self.config = new_cfg;
+                self.autostart = is_autostart_enabled();
+                self.sync_tray();
+            }
+            UserEvent::ExitForUpdate => {
+                let _ = self.worker_tx.send(WorkerCommand::Shutdown);
+                self.tray_icon = None;
+                event_loop.exit();
+            }
             UserEvent::CustomColorPicked { profile, color } => {
                 self.config.set_profile_color(profile, &color.to_hex());
                 let _ = self.config.save();
@@ -260,6 +322,32 @@ impl ApplicationHandler<UserEvent> for WindowsTrayApp {
                     let _ = self.worker_tx.send(WorkerCommand::Shutdown);
                     self.tray_icon = None;
                     event_loop.exit();
+                    return;
+                }
+                if ev.id == handles.settings_id {
+                    launch_settings_window();
+                    return;
+                }
+                if ev.id == handles.auto_switch_id {
+                    self.config.auto_switch_enabled = !self.config.auto_switch_enabled;
+                    let _ = self.config.save();
+                    let _ = self
+                        .worker_tx
+                        .send(WorkerCommand::UpdateConfig(self.config.clone()));
+                    self.sync_tray();
+                    return;
+                }
+                if ev.id == handles.auto_update_id {
+                    self.config.auto_update = !self.config.auto_update;
+                    let _ = self.config.save();
+                    let _ = self
+                        .worker_tx
+                        .send(WorkerCommand::UpdateConfig(self.config.clone()));
+                    self.sync_tray();
+                    return;
+                }
+                if ev.id == handles.check_update_id {
+                    let _ = self.worker_tx.send(WorkerCommand::CheckUpdateNow);
                     return;
                 }
                 if ev.id == handles.refresh_id {
@@ -342,8 +430,17 @@ pub fn run(config: AppConfig) -> Result<(), String> {
     event_loop.set_control_flow(ControlFlow::Wait);
 
     let proxy_hid = event_loop.create_proxy();
-    let worker_tx = spawn_hid_worker(config.clone(), move |state| {
-        let _ = proxy_hid.send_event(UserEvent::MouseUpdated(state));
+    let worker_tx = spawn_hid_worker(config.clone(), move |ev| match ev {
+        WorkerEvent::MouseUpdated(state) => {
+            let _ = proxy_hid.send_event(UserEvent::MouseUpdated(state));
+        }
+        WorkerEvent::ConfigReloaded(cfg) => {
+            let _ = proxy_hid.send_event(UserEvent::ConfigReloaded(cfg));
+        }
+        WorkerEvent::ExitForUpdate => {
+            let _ = proxy_hid.send_event(UserEvent::ExitForUpdate);
+        }
+        WorkerEvent::UpdateStatus(_) => {}
     });
 
     let proxy_menu = event_loop.create_proxy();
