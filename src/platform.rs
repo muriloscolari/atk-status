@@ -135,12 +135,13 @@ pub fn notify_info(title: &str, body: &str) {
 
 pub fn launch_settings_window() {
     if let Ok(exe) = std::env::current_exe() {
-        if let Ok(mut child) = std::process::Command::new(exe)
-            .arg("--settings")
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--settings")
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
+            .stderr(std::process::Stdio::null());
+        #[cfg(target_os = "linux")]
+        cmd.env("MANGOHUD", "0");
+        if let Ok(mut child) = cmd.spawn() {
             std::thread::spawn(move || {
                 let _ = child.wait();
             });

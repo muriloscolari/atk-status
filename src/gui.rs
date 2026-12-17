@@ -24,7 +24,6 @@ use gpui_component::{
     scroll::ScrollableElement as _,
     select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
     switch::Switch,
-    tab::{Tab, TabBar},
     theme::{Theme, ThemeMode},
     v_flex, Disableable as _, Icon, IconName, IndexPath, Root, Sizable as _,
 };
@@ -53,21 +52,11 @@ enum SettingsTab {
 }
 
 impl SettingsTab {
-    fn index(self) -> usize {
-        match self {
-            Self::Profiles => 0,
-            Self::GamesAndApps => 1,
-            Self::Updates => 2,
-        }
-    }
-
-    fn from_index(idx: usize) -> Self {
-        match idx {
-            1 => Self::GamesAndApps,
-            2 => Self::Updates,
-            _ => Self::Profiles,
-        }
-    }
+    const ALL: [(Self, &'static str, IconName); 3] = [
+        (Self::Profiles, "Perfis & Cores", IconName::Palette),
+        (Self::GamesAndApps, "Jogos & Apps", IconName::Cpu),
+        (Self::Updates, "Atualizações", IconName::RefreshCw),
+    ];
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -717,23 +706,56 @@ impl SettingsView {
                     ),
             )
             .child(
-                TabBar::new("settings-tabs")
-                    .segmented()
-                    .small()
-                    .selected_index(self.tab.index())
-                    .on_click(cx.listener(|this, idx: &usize, _window, cx| {
-                        let next = SettingsTab::from_index(*idx);
-                        if this.tab != next {
-                            this.tab = next;
-                            if next == SettingsTab::GamesAndApps {
-                                this.refresh_processes(cx);
-                            }
-                            cx.notify();
-                        }
-                    }))
-                    .child(Tab::new().label("Perfis & Cores").icon(IconName::Palette))
-                    .child(Tab::new().label("Jogos & Apps").icon(IconName::Cpu))
-                    .child(Tab::new().label("Atualizações").icon(IconName::RefreshCw)),
+                h_flex()
+                    .p_1()
+                    .rounded(px(9.))
+                    .bg(rgb(BG_WELL))
+                    .border_1()
+                    .border_color(rgb(BORDER_SUBTLE))
+                    .items_center()
+                    .gap_1()
+                    .children(SettingsTab::ALL.iter().enumerate().map(
+                        |(i, &(tab_kind, label, ref icon))| {
+                            let active = self.tab == tab_kind;
+                            let icon = icon.clone();
+                            h_flex()
+                                .id(("nav-tab", i))
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(px(7.))
+                                .items_center()
+                                .gap_1p5()
+                                .cursor_pointer()
+                                .bg(if active {
+                                    rgb(ACCENT_BLUE)
+                                } else {
+                                    rgb(BG_WELL)
+                                })
+                                .when(!active, |el| el.hover(|s| s.bg(rgb(BG_ROW_HOVER))))
+                                .text_xs()
+                                .font_weight(if active {
+                                    gpui::FontWeight::SEMIBOLD
+                                } else {
+                                    gpui::FontWeight::MEDIUM
+                                })
+                                .text_color(if active {
+                                    rgb(0xFFFFFF)
+                                } else {
+                                    rgb(TEXT_MUTED)
+                                })
+                                .child(Icon::new(icon).xsmall())
+                                .child(label)
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    if this.tab != tab_kind {
+                                        this.tab = tab_kind;
+                                        if tab_kind == SettingsTab::GamesAndApps {
+                                            this.refresh_processes(cx);
+                                        }
+                                        cx.notify();
+                                    }
+                                }))
+                        },
+                    )),
             )
     }
 
@@ -1845,12 +1867,23 @@ pub fn run_settings_gui(config: AppConfig) -> Result<(), String> {
             ..Default::default()
         };
 
-        let _ = cx.open_window(options, |window, cx| {
+        let open_task = cx.open_window(options, |window, cx| {
             let view = cx.new(|cx| SettingsView::new(config, window, cx));
             cx.new(|cx| Root::new(view, window, cx))
         });
 
-        cx.activate(true);
+        cx.spawn(async move |cx| {
+            match open_task.await {
+                Ok(_) => {
+                    let _ = cx.update(|cx| cx.activate(true));
+                }
+                Err(e) => {
+                    eprintln!("[atk-status] Falha ao abrir janela de configurações: {e:?}");
+                    let _ = cx.update(|cx| cx.quit());
+                }
+            }
+        })
+        .detach();
     });
 
     Ok(())
