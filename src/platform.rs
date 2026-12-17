@@ -63,8 +63,15 @@ pub fn pick_custom_color(current: ColorRgb, title: &str) -> Option<ColorRgb> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn prompt_rename_profile(current: &str, profile_num: u8) -> Option<String> {
-    let prompt = format!("Nome personalizado para o Perfil {profile_num}:");
+pub fn prompt_rename_profile(
+    current: &str,
+    profile_num: u8,
+    lang: crate::i18n::Lang,
+) -> Option<String> {
+    let prompt = match lang {
+        crate::i18n::Lang::Pt => format!("Nome personalizado para o Perfil {profile_num}:"),
+        crate::i18n::Lang::En => format!("Custom name for Profile {profile_num}:"),
+    };
     let out = Command::new("kdialog")
         .args(["--title", "ATK Status", "--inputbox", &prompt, current])
         .output()
@@ -100,8 +107,17 @@ pub fn show_kde_osd(icon_name: &str, text: &str) {
 }
 
 #[cfg(target_os = "linux")]
-pub fn notify_low_battery(level: u8) {
-    let body = format!("Bateria do ATK A9 em {level}%. Conecte o cabo para carregar.");
+pub fn notify_low_battery(level: u8, lang: crate::i18n::Lang) {
+    let (title, body) = match lang {
+        crate::i18n::Lang::Pt => (
+            "Bateria baixa — ATK A9",
+            format!("Bateria do ATK A9 em {level}%. Conecte o cabo para carregar."),
+        ),
+        crate::i18n::Lang::En => (
+            "Low Battery — ATK A9",
+            format!("ATK A9 battery at {level}%. Plug in the USB cable to charge."),
+        ),
+    };
     let res = Command::new("notify-send")
         .args([
             "-a",
@@ -110,7 +126,7 @@ pub fn notify_low_battery(level: u8) {
             "battery-caution",
             "-u",
             "normal",
-            "Bateria baixa — ATK A9",
+            title,
             &body,
         ])
         .spawn();

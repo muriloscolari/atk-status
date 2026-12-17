@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod battery;
 mod config;
 mod detector;
 mod gui;
+mod i18n;
 mod icon;
 mod platform;
 mod protocol;
@@ -221,7 +223,12 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
 
     if args.iter().any(|a| a == "--settings") {
-        if let Err(e) = gui::run_settings_gui(config) {
+        let initial_tab = args
+            .iter()
+            .position(|a| a == "--tab")
+            .and_then(|i| args.get(i + 1))
+            .map(|s| s.as_str());
+        if let Err(e) = gui::run_settings_gui(config, initial_tab) {
             eprintln!("[atk-status] {e}");
             std::process::exit(1);
         }
@@ -234,6 +241,39 @@ fn main() {
         if let Err(e) = run_probe(&config) {
             eprintln!("Erro: {e}");
             std::process::exit(1);
+        }
+        return;
+    }
+
+    if args.iter().any(|a| a == "--battery-stats") {
+        #[cfg(target_os = "windows")]
+        attach_parent_console();
+        let (storage, samples) = battery::load_samples(&config);
+        let stats = battery::compute_battery_stats(
+            &samples,
+            battery::unix_now(),
+            battery::local_utc_offset_secs(),
+        );
+        println!(
+            "Armazenamento: {} ({})",
+            storage.active_path.display(),
+            storage.status_label(config.lang())
+        );
+        println!("Amostras: {}", stats.total_samples);
+        if let Some(lvl) = stats.current_level {
+            println!("Bateria atual: {lvl}% (carregando={})", stats.is_charging);
+        }
+        println!(
+            "Tempo ativo total: {} (Linux: {}, Windows: {})",
+            battery::format_duration_hm(stats.total_active_secs),
+            battery::format_duration_hm(stats.total_linux_secs),
+            battery::format_duration_hm(stats.total_windows_secs)
+        );
+        if let Some(rate) = stats.drain_per_hour_active {
+            println!("Consumo estimado: {rate:.2}%/h");
+        }
+        if let Some(rem) = stats.est_remaining_hours {
+            println!("Autonomia restante: {}", battery::format_hours_estimate(rem));
         }
         return;
     }

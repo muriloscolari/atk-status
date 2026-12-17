@@ -1,4 +1,5 @@
 use crate::config::{AppConfig, ColorRgb, IconStyle, PRESET_COLORS};
+use crate::i18n::{preset_color_name, tr, Lang};
 use crate::icon::{render_color_swatch_png, MULTI_DPI_SIZES, TOOLTIP_ICON_SIZE};
 use crate::platform::{
     is_autostart_enabled, launch_settings_window, notify_info, notify_low_battery,
@@ -94,7 +95,7 @@ impl AtkTray {
                 && !self.low_battery_notified
             {
                 self.low_battery_notified = true;
-                notify_low_battery(bat.level);
+                notify_low_battery(bat.level, self.config.lang());
             }
         }
     }
@@ -155,15 +156,16 @@ impl Tray for AtkTray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
+        let lang = self.config.lang();
         let header = MenuItem::Standard(StandardItem {
-            label: format_device_header(&self.state),
+            label: format_device_header(&self.state, lang),
             icon_name: "input-mouse".into(),
             enabled: false,
             ..Default::default()
         });
 
         let battery_row = MenuItem::Standard(StandardItem {
-            label: format_battery_row(&self.state),
+            label: format_battery_row(&self.state, lang),
             icon_name: battery_breeze_icon(self.state.battery, self.state.connected).into(),
             enabled: false,
             ..Default::default()
@@ -175,7 +177,7 @@ impl Tray for AtkTray {
 
         if let Some(ref app_name) = self.state.active_auto_app {
             items.push(MenuItem::Standard(StandardItem {
-                label: format!("Modo auto ativo: {app_name}"),
+                label: format!("{}: {app_name}", tr(lang, "Modo auto ativo", "Auto mode active")),
                 icon_name: "applications-games".into(),
                 enabled: false,
                 ..Default::default()
@@ -203,7 +205,7 @@ impl Tray for AtkTray {
                 format!(" [{}]", tags.join("/"))
             };
             let label = if is_active {
-                format!("{name}{tag_str}  •  Ativo")
+                format!("{name}{tag_str}  •  {}", tr(lang, "Ativo", "Active"))
             } else {
                 format!("{name}{tag_str}")
             };
@@ -221,7 +223,12 @@ impl Tray for AtkTray {
         items.push(MenuItem::Separator);
 
         items.push(MenuItem::Standard(StandardItem {
-            label: "Configurações (Jogos, Perfis e Updates)...".into(),
+            label: tr(
+                lang,
+                "Configurações (Perfis, Jogos, Bateria)...",
+                "Settings (Profiles, Games, Battery)...",
+            )
+            .into(),
             icon_name: "configure".into(),
             activate: Box::new(|_this: &mut Self| {
                 launch_settings_window();
@@ -230,7 +237,7 @@ impl Tray for AtkTray {
         }));
 
         items.push(MenuItem::Checkmark(CheckmarkItem {
-            label: "Troca automática para jogos".into(),
+            label: tr(lang, "Troca automática para jogos", "Auto-switch for games").into(),
             checked: self.config.auto_switch_enabled,
             activate: Box::new(|this: &mut Self| {
                 this.config.auto_switch_enabled = !this.config.auto_switch_enabled;
@@ -247,12 +254,12 @@ impl Tray for AtkTray {
         let active_hex = active_color.to_hex();
         let mut color_submenu_items: Vec<MenuItem<Self>> = PRESET_COLORS
             .iter()
-            .map(|&(name, hex)| {
+            .map(|&(_name, hex)| {
                 let hex_owned = hex.to_string();
                 let swatch_rgb = ColorRgb::from_hex(hex).unwrap_or(active_color);
                 let selected = active_hex.eq_ignore_ascii_case(hex);
                 MenuItem::Standard(StandardItem {
-                    label: name.into(),
+                    label: preset_color_name(lang, hex).into(),
                     icon_data: render_color_swatch_png(swatch_rgb, selected),
                     activate: Box::new(move |this: &mut Self| {
                         let p = this.active_profile();
@@ -271,7 +278,7 @@ impl Tray for AtkTray {
         color_submenu_items.push(MenuItem::Separator);
 
         color_submenu_items.push(MenuItem::Standard(StandardItem {
-            label: "Escolher cor personalizada...".into(),
+            label: tr(lang, "Escolher cor personalizada...", "Pick custom color...").into(),
             icon_name: "color-picker".into(),
             activate: Box::new(|this: &mut Self| {
                 let Some(handle) = this.handle.clone() else {
@@ -279,7 +286,11 @@ impl Tray for AtkTray {
                 };
                 let p = this.active_profile();
                 let current = this.config.profile_color(p);
-                let title = format!("Cor — {}", this.config.profile_name(p));
+                let title = format!(
+                    "{} — {}",
+                    tr(this.config.lang(), "Cor", "Color"),
+                    this.config.profile_name(p)
+                );
                 std::thread::spawn(move || {
                     if let Some(chosen) = pick_custom_color(current, &title) {
                         let hex = chosen.to_hex();
@@ -298,7 +309,7 @@ impl Tray for AtkTray {
         }));
 
         color_submenu_items.push(MenuItem::Standard(StandardItem {
-            label: "Renomear perfil...".into(),
+            label: tr(lang, "Renomear perfil...", "Rename profile...").into(),
             icon_name: "edit-rename".into(),
             activate: Box::new(|this: &mut Self| {
                 let Some(handle) = this.handle.clone() else {
@@ -306,8 +317,9 @@ impl Tray for AtkTray {
                 };
                 let p = this.active_profile();
                 let current_name = this.config.profile_name(p);
+                let lang = this.config.lang();
                 std::thread::spawn(move || {
-                    if let Some(new_name) = prompt_rename_profile(&current_name, p + 1) {
+                    if let Some(new_name) = prompt_rename_profile(&current_name, p + 1, lang) {
                         let _ = handle.update(move |tray: &mut AtkTray| {
                             tray.config.set_profile_name(p, new_name);
                             let _ = tray.config.save();
@@ -322,7 +334,11 @@ impl Tray for AtkTray {
         }));
 
         items.push(MenuItem::SubMenu(SubMenu {
-            label: format!("Cor e nome ({})", self.config.profile_name(active_idx)),
+            label: format!(
+                "{} ({})",
+                tr(lang, "Cor e nome", "Color & name"),
+                self.config.profile_name(active_idx)
+            ),
             icon_name: "preferences-desktop-color".into(),
             submenu: color_submenu_items,
             ..Default::default()
@@ -347,18 +363,23 @@ impl Tray for AtkTray {
                 }),
                 options: vec![
                     RadioItem {
-                        label: "Ícone: Mouse ATK + Anel de Bateria".into(),
+                        label: tr(
+                            lang,
+                            "Ícone: Mouse ATK + Anel de Bateria",
+                            "Icon: ATK Mouse + Battery Ring",
+                        )
+                        .into(),
                         ..Default::default()
                     },
                     RadioItem {
-                        label: "Ícone: Badge Minimalista".into(),
+                        label: tr(lang, "Ícone: Badge Minimalista", "Icon: Minimal Badge").into(),
                         ..Default::default()
                     },
                 ],
             }),
             MenuItem::Separator,
             MenuItem::Checkmark(CheckmarkItem {
-                label: "Anel de bateria no ícone".into(),
+                label: tr(lang, "Anel de bateria no ícone", "Battery ring on icon").into(),
                 checked: self.config.show_battery_ring,
                 activate: Box::new(|this: &mut Self| {
                     this.config.show_battery_ring = !this.config.show_battery_ring;
@@ -368,7 +389,7 @@ impl Tray for AtkTray {
                 ..Default::default()
             }),
             MenuItem::Checkmark(CheckmarkItem {
-                label: "OSD do KDE ao trocar perfil".into(),
+                label: tr(lang, "OSD do KDE ao trocar perfil", "KDE OSD on profile switch").into(),
                 checked: self.config.show_osd,
                 activate: Box::new(|this: &mut Self| {
                     this.config.show_osd = !this.config.show_osd;
@@ -377,7 +398,8 @@ impl Tray for AtkTray {
                 ..Default::default()
             }),
             MenuItem::Checkmark(CheckmarkItem {
-                label: "Alertar bateria baixa (≤ 15%)".into(),
+                label: tr(lang, "Alertar bateria baixa (≤ 15%)", "Low battery alert (≤ 15%)")
+                    .into(),
                 checked: self.config.low_battery_notify,
                 activate: Box::new(|this: &mut Self| {
                     this.config.low_battery_notify = !this.config.low_battery_notify;
@@ -386,7 +408,7 @@ impl Tray for AtkTray {
                 ..Default::default()
             }),
             MenuItem::Checkmark(CheckmarkItem {
-                label: "Atualização automática (GitHub)".into(),
+                label: tr(lang, "Atualização automática (GitHub)", "Auto-update (GitHub)").into(),
                 checked: self.config.auto_update,
                 activate: Box::new(|this: &mut Self| {
                     this.config.auto_update = !this.config.auto_update;
@@ -398,7 +420,7 @@ impl Tray for AtkTray {
                 ..Default::default()
             }),
             MenuItem::Checkmark(CheckmarkItem {
-                label: "Iniciar com o sistema".into(),
+                label: tr(lang, "Iniciar com o sistema", "Start on login").into(),
                 checked: self.autostart,
                 activate: Box::new(|this: &mut Self| {
                     let target = !this.autostart;
@@ -410,7 +432,7 @@ impl Tray for AtkTray {
             }),
             MenuItem::Separator,
             MenuItem::Standard(StandardItem {
-                label: "Verificar atualizações agora".into(),
+                label: tr(lang, "Verificar atualizações agora", "Check for updates now").into(),
                 icon_name: "system-software-update".into(),
                 activate: Box::new(|this: &mut Self| {
                     let _ = this.worker_tx.send(WorkerCommand::CheckUpdateNow);
@@ -418,7 +440,7 @@ impl Tray for AtkTray {
                 ..Default::default()
             }),
             MenuItem::Standard(StandardItem {
-                label: "Abrir pasta de configuração".into(),
+                label: tr(lang, "Abrir pasta de configuração", "Open config folder").into(),
                 icon_name: "document-edit".into(),
                 activate: Box::new(|_this: &mut Self| {
                     open_config_folder();
@@ -428,14 +450,14 @@ impl Tray for AtkTray {
         ];
 
         items.push(MenuItem::SubMenu(SubMenu {
-            label: "Aparência e preferências".into(),
+            label: tr(lang, "Aparência e preferências", "Appearance & preferences").into(),
             icon_name: "preferences-system".into(),
             submenu: prefs_submenu,
             ..Default::default()
         }));
 
         items.push(MenuItem::Standard(StandardItem {
-            label: "Atualizar agora".into(),
+            label: tr(lang, "Atualizar agora", "Refresh now").into(),
             icon_name: "view-refresh".into(),
             activate: Box::new(|this: &mut Self| {
                 let _ = this.worker_tx.send(WorkerCommand::RefreshNow);
@@ -446,7 +468,7 @@ impl Tray for AtkTray {
         items.push(MenuItem::Separator);
 
         items.push(MenuItem::Standard(StandardItem {
-            label: "Sair".into(),
+            label: tr(lang, "Sair", "Quit").into(),
             icon_name: "application-exit".into(),
             activate: Box::new(|this: &mut Self| {
                 let _ = this.worker_tx.send(WorkerCommand::Shutdown);
@@ -473,6 +495,7 @@ pub fn run(config: AppConfig) -> Result<(), String> {
 
     let handle_for_worker = handle.clone();
     let quit_for_worker = Arc::clone(&quit_signal);
+    let config_lang = config.lang();
     let worker_tx = spawn_hid_worker(config, move |ev| match ev {
         WorkerEvent::MouseUpdated(new_state) => {
             let _ = handle_for_worker.update(move |tray: &mut AtkTray| {
@@ -485,7 +508,13 @@ pub fn run(config: AppConfig) -> Result<(), String> {
             });
         }
         WorkerEvent::UpdateStatus(msg) => {
-            notify_info("ATK Status — Atualização", &msg);
+            notify_info(
+                match config_lang {
+                    Lang::Pt => "ATK Status — Atualização",
+                    Lang::En => "ATK Status — Update",
+                },
+                &msg,
+            );
         }
         WorkerEvent::ExitForUpdate => {
             let (lock, cvar) = &*quit_for_worker;

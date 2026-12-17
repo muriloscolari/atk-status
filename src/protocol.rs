@@ -40,9 +40,15 @@ pub enum ConnectionMode {
 
 impl ConnectionMode {
     pub fn label(self) -> &'static str {
-        match self {
-            Self::WirelessDongle => "Sem fio (2.4G)",
-            Self::WiredUsb => "Cabo USB",
+        self.label_for(crate::i18n::detect_system_lang())
+    }
+
+    pub fn label_for(self, lang: crate::i18n::Lang) -> &'static str {
+        match (lang, self) {
+            (crate::i18n::Lang::Pt, Self::WirelessDongle) => "Sem fio (2.4G)",
+            (crate::i18n::Lang::En, Self::WirelessDongle) => "Wireless (2.4G)",
+            (crate::i18n::Lang::Pt, Self::WiredUsb) => "Cabo USB",
+            (crate::i18n::Lang::En, Self::WiredUsb) => "Wired USB",
         }
     }
 }

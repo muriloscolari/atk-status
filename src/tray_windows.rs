@@ -1,4 +1,5 @@
 use crate::config::{AppConfig, ColorRgb, IconStyle, PRESET_COLORS};
+use crate::i18n::{preset_color_name, tr};
 use crate::icon::{render_color_swatch_rgba, SWATCH_SIZE};
 use crate::platform::{
     apply_dark_mode_to_tray_windows, enable_windows_dark_menus, is_autostart_enabled,
@@ -54,14 +55,19 @@ fn swatch_menu_icon(color: ColorRgb, selected: bool) -> Option<MenuIcon> {
 }
 
 fn build_menu(config: &AppConfig, state: &MouseState, autostart: bool) -> MenuHandles {
+    let lang = config.lang();
     let menu = Menu::new();
 
-    let header = MenuItem::new(format_device_header(state), false, None);
-    let battery = MenuItem::new(format_battery_row(state), false, None);
+    let header = MenuItem::new(format_device_header(state, lang), false, None);
+    let battery = MenuItem::new(format_battery_row(state, lang), false, None);
     let _ = menu.append(&header);
     let _ = menu.append(&battery);
     if let Some(ref app_name) = state.active_auto_app {
-        let auto_row = MenuItem::new(format!("Modo auto ativo: {app_name}"), false, None);
+        let auto_row = MenuItem::new(
+            format!("{}: {app_name}", tr(lang, "Modo auto ativo", "Auto mode active")),
+            false,
+            None,
+        );
         let _ = menu.append(&auto_row);
     }
     let _ = menu.append(&PredefinedMenuItem::separator());
@@ -86,7 +92,7 @@ fn build_menu(config: &AppConfig, state: &MouseState, autostart: bool) -> MenuHa
             format!(" [{}]", tags.join("/"))
         };
         let label = if is_active {
-            format!("{name}{tag_str}  •  Ativo")
+            format!("{name}{tag_str}  •  {}", tr(lang, "Ativo", "Active"))
         } else {
             format!("{name}{tag_str}")
         };
@@ -102,12 +108,20 @@ fn build_menu(config: &AppConfig, state: &MouseState, autostart: bool) -> MenuHa
 
     let _ = menu.append(&PredefinedMenuItem::separator());
 
-    let settings_item = MenuItem::new("Configurações (Jogos, Perfis e Updates)...", true, None);
+    let settings_item = MenuItem::new(
+        tr(
+            lang,
+            "Configurações (Perfis, Jogos, Bateria)...",
+            "Settings (Profiles, Games, Battery)...",
+        ),
+        true,
+        None,
+    );
     let settings_id = settings_item.id().clone();
     let _ = menu.append(&settings_item);
 
     let auto_switch_item = CheckMenuItem::new(
-        "Troca automática para jogos",
+        tr(lang, "Troca automática para jogos", "Auto-switch for games"),
         true,
         config.auto_switch_enabled,
         None,
@@ -120,34 +134,54 @@ fn build_menu(config: &AppConfig, state: &MouseState, autostart: bool) -> MenuHa
     let active_color = config.profile_color(active_idx);
     let active_hex = active_color.to_hex();
     let color_submenu = Submenu::new(
-        format!("Cor do {}", config.profile_name(active_idx)),
+        format!(
+            "{} {}",
+            tr(lang, "Cor do", "Color for"),
+            config.profile_name(active_idx)
+        ),
         true,
     );
     let mut color_ids = Vec::new();
-    for &(name, hex) in PRESET_COLORS {
+    for &(_name, hex) in PRESET_COLORS {
         let rgb = ColorRgb::from_hex(hex).unwrap_or(active_color);
         let selected = active_hex.eq_ignore_ascii_case(hex);
-        let item = IconMenuItem::new(name, true, swatch_menu_icon(rgb, selected), None);
+        let item = IconMenuItem::new(
+            preset_color_name(lang, hex),
+            true,
+            swatch_menu_icon(rgb, selected),
+            None,
+        );
         color_ids.push((hex.to_string(), item.id().clone()));
         let _ = color_submenu.append(&item);
     }
     let _ = color_submenu.append(&PredefinedMenuItem::separator());
-    let custom_color = MenuItem::new("Escolher cor personalizada...", true, None);
+    let custom_color = MenuItem::new(
+        tr(lang, "Escolher cor personalizada...", "Pick custom color..."),
+        true,
+        None,
+    );
     let custom_color_id = custom_color.id().clone();
     let _ = color_submenu.append(&custom_color);
     let _ = menu.append(&color_submenu);
 
     // Appearance & preferences submenu
-    let prefs_submenu = Submenu::new("Aparência e preferências", true);
+    let prefs_submenu = Submenu::new(
+        tr(lang, "Aparência e preferências", "Appearance & preferences"),
+        true,
+    );
     let style_mouse = CheckMenuItem::new(
-        "Ícone: Mouse ATK + Anel de Bateria",
+        tr(
+            lang,
+            "Ícone: Mouse ATK + Anel de Bateria",
+            "Icon: ATK Mouse + Battery Ring",
+        ),
         true,
         config.icon_style == IconStyle::MouseRing,
         None,
     );
     let style_mouse_id = style_mouse.id().clone();
     let style_minimal = CheckMenuItem::new(
-        "Ícone: Badge Minimalista",
+        tr(lang, "Ícone: Badge Minimalista", "Icon: Minimal Badge"),
         true,
         config.icon_style == IconStyle::MinimalBadge,
         None,
@@ -158,7 +192,7 @@ fn build_menu(config: &AppConfig, state: &MouseState, autostart: bool) -> MenuHa
     let _ = prefs_submenu.append(&PredefinedMenuItem::separator());
 
     let toggle_ring = CheckMenuItem::new(
-        "Anel de bateria no ícone",
+        tr(lang, "Anel de bateria no ícone", "Battery ring on icon"),
         true,
         config.show_battery_ring,
         None,
@@ -167,7 +201,7 @@ fn build_menu(config: &AppConfig, state: &MouseState, autostart: bool) -> MenuHa
     let _ = prefs_submenu.append(&toggle_ring);
 
     let auto_update_item = CheckMenuItem::new(
-        "Atualização automática (GitHub)",
+        tr(lang, "Atualização automática (GitHub)", "Auto-update (GitHub)"),
         true,
         config.auto_update,
         None,
@@ -175,27 +209,40 @@ fn build_menu(config: &AppConfig, state: &MouseState, autostart: bool) -> MenuHa
     let auto_update_id = auto_update_item.id().clone();
     let _ = prefs_submenu.append(&auto_update_item);
 
-    let autostart_item = CheckMenuItem::new("Iniciar com o Windows", true, autostart, None);
+    let autostart_item = CheckMenuItem::new(
+        tr(lang, "Iniciar com o Windows", "Start with Windows"),
+        true,
+        autostart,
+        None,
+    );
     let autostart_id = autostart_item.id().clone();
     let _ = prefs_submenu.append(&autostart_item);
 
     let _ = prefs_submenu.append(&PredefinedMenuItem::separator());
-    let check_update = MenuItem::new("Verificar atualizações agora", true, None);
+    let check_update = MenuItem::new(
+        tr(lang, "Verificar atualizações agora", "Check for updates now"),
+        true,
+        None,
+    );
     let check_update_id = check_update.id().clone();
     let _ = prefs_submenu.append(&check_update);
 
-    let open_cfg = MenuItem::new("Abrir pasta de configuração", true, None);
+    let open_cfg = MenuItem::new(
+        tr(lang, "Abrir pasta de configuração", "Open config folder"),
+        true,
+        None,
+    );
     let open_cfg_id = open_cfg.id().clone();
     let _ = prefs_submenu.append(&open_cfg);
     let _ = menu.append(&prefs_submenu);
 
-    let refresh = MenuItem::new("Atualizar agora", true, None);
+    let refresh = MenuItem::new(tr(lang, "Atualizar agora", "Refresh now"), true, None);
     let refresh_id = refresh.id().clone();
     let _ = menu.append(&refresh);
 
     let _ = menu.append(&PredefinedMenuItem::separator());
 
-    let quit = MenuItem::new("Sair", true, None);
+    let quit = MenuItem::new(tr(lang, "Sair", "Quit"), true, None);
     let quit_id = quit.id().clone();
     let _ = menu.append(&quit);
 

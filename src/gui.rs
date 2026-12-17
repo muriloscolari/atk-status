@@ -3,11 +3,16 @@
 // warm off-white ink (#EFECE6), hairline rules (#2B2925 / #1D1B18),
 // orange signal (#F07C38) + sky-blue secondary (#74AEF2), mono measurements, 2px precision radius.
 
+use crate::battery::{
+    clear_history, compute_battery_stats, format_duration_hm, format_hours_estimate, load_samples,
+    local_utc_offset_secs, unix_now, BatteryStats, BatteryStorageInfo,
+};
 use crate::config::{AppConfig, AppRule, ColorRgb, IconStyle, PRESET_COLORS};
 use crate::detector::{
     evaluate_rules, is_noisy_system_process, list_running_processes, process_matches_rule,
     RunningProcess,
 };
+use crate::i18n::{tr, Lang, LanguagePreference};
 use crate::platform::{is_autostart_enabled, set_autostart};
 use crate::ui_shared::open_config_folder;
 use crate::updater::{
@@ -59,15 +64,35 @@ const COLOR_DANGER: u32 = 0xE86862;
 enum SettingsTab {
     Profiles,
     GamesAndApps,
+    Battery,
     Updates,
 }
 
 impl SettingsTab {
-    const ALL: [(Self, &'static str); 3] = [
-        (Self::Profiles, "Perfis"),
-        (Self::GamesAndApps, "Jogos e apps"),
-        (Self::Updates, "Atualizações"),
+    const ALL: [Self; 4] = [
+        Self::Profiles,
+        Self::GamesAndApps,
+        Self::Battery,
+        Self::Updates,
     ];
+
+    fn label(self, lang: Lang) -> &'static str {
+        match self {
+            Self::Profiles => tr(lang, "Perfis", "Profiles"),
+            Self::GamesAndApps => tr(lang, "Jogos e apps", "Games & apps"),
+            Self::Battery => tr(lang, "Bateria", "Battery"),
+            Self::Updates => tr(lang, "Atualizações", "Updates"),
+        }
+    }
+
+    fn from_arg(arg: Option<&str>) -> Self {
+        match arg.map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("games" | "jogos" | "apps") => Self::GamesAndApps,
+            Some("battery" | "bateria") => Self::Battery,
+            Some("updates" | "atualizacoes") => Self::Updates,
+            _ => Self::Profiles,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -178,6 +203,12 @@ struct SettingsView {
     rule_selects: Vec<Entity<SelectState<SearchableVec<RuleProfileChoice>>>>,
     rule_select_subs: Vec<Subscription>,
 
+    // Battery stats tab state
+    battery_storage: BatteryStorageInfo,
+    battery_stats: BatteryStats,
+    battery_sync_input: Entity<InputState>,
+    confirm_clear_battery: Option<Instant>,
+
     // Updates tab state
     update_busy: bool,
     update_status: UpdateStatusKind,
@@ -188,7 +219,12 @@ struct SettingsView {
 }
 
 impl SettingsView {
-    fn new(config: AppConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        config: AppConfig,
+        initial_tab: SettingsTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut subscriptions = Vec::new();
         let profile_choices = Self::build_profile_choices(&config);
         let rule_choices = Self::build_rule_choices(&config);
@@ -289,8 +325,13 @@ impl SettingsView {
             profile_color_pickers.push(picker_state);
         }
 
+        let lang = config.lang();
         let proc_filter_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Filtrar por nome ou caminho")
+            InputState::new(window, cx).placeholder(tr(
+                lang,
+                "Filtrar por nome ou caminho",
+                "Filter by name or path",
+            ))
         });
         subscriptions.push(cx.subscribe_in(
             &proc_filter_input,
@@ -303,7 +344,11 @@ impl SettingsView {
         ));
 
         let manual_proc_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Nome do executável (ex: cs2.exe, blender)")
+            InputState::new(window, cx).placeholder(tr(
+                lang,
+                "Nome do executável (ex: cs2.exe, blender)",
+                "Executable name (e.g. cs2.exe, blender)",
+            ))
         });
         subscriptions.push(cx.subscribe_in(
             &manual_proc_input,
@@ -336,9 +381,23 @@ impl SettingsView {
             },
         ));
 
+        let (battery_storage, battery_samples) = load_samples(&config);
+        let battery_stats =
+            compute_battery_stats(&battery_samples, unix_now(), local_utc_offset_secs());
+        let initial_sync_path = config.battery_sync_path.clone().unwrap_or_default();
+        let battery_sync_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr(
+                    lang,
+                    "Auto (deixe vazio) ou caminho compartilhado...",
+                    "Auto (leave empty) or shared folder path...",
+                ))
+                .default_value(initial_sync_path)
+        });
+
         let mut view = Self {
             config,
-            tab: SettingsTab::Profiles,
+            tab: initial_tab,
             autostart: is_autostart_enabled(),
             status_toast: None,
             desktop_select,
@@ -354,35 +413,77 @@ impl SettingsView {
             manual_rule_select,
             rule_selects: Vec::new(),
             rule_select_subs: Vec::new(),
+            battery_storage,
+            battery_stats,
+            battery_sync_input,
+            confirm_clear_battery: None,
             update_busy: false,
             update_status: UpdateStatusKind::Idle,
             update_info: None,
-            update_message: "Clique para consultar novas releases no GitHub.".into(),
+            update_message: tr(
+                lang,
+                "Clique para consultar novas releases no GitHub.",
+                "Click to check GitHub Releases for updates.",
+            )
+            .into(),
             _subscriptions: subscriptions,
         };
 
         view.rebuild_rule_selects(window, cx);
 
-        // Background refresh of running processes every 4s while on Games & Apps tab
-        cx.spawn(async move |weak, cx| loop {
-            cx.background_executor().timer(Duration::from_secs(4)).await;
-            let should_scan = weak
-                .read_with(cx, |this, _| this.tab == SettingsTab::GamesAndApps)
-                .unwrap_or(false);
-            if should_scan {
-                let procs = cx
-                    .background_executor()
-                    .spawn(async move { list_running_processes() })
-                    .await;
-                let updated = weak.update(cx, |this, cx| {
-                    this.running_procs = procs;
-                    cx.notify();
-                });
-                if updated.is_err() {
-                    break;
+        // Background refresh: processes every 4s on Games tab, battery stats every 12s on Battery tab
+        cx.spawn(async move |weak, cx| {
+            let mut ticks: u32 = 0;
+            loop {
+                cx.background_executor().timer(Duration::from_secs(4)).await;
+                ticks = ticks.wrapping_add(1);
+                let current_tab = weak.read_with(cx, |this, _| this.tab).ok();
+                match current_tab {
+                    Some(SettingsTab::GamesAndApps) => {
+                        let procs = cx
+                            .background_executor()
+                            .spawn(async move { list_running_processes() })
+                            .await;
+                        if weak
+                            .update(cx, |this, cx| {
+                                this.running_procs = procs;
+                                cx.notify();
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Some(SettingsTab::Battery) if ticks % 3 == 0 => {
+                        let cfg = weak.read_with(cx, |this, _| this.config.clone()).ok();
+                        if let Some(cfg) = cfg {
+                            let (storage, stats) = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    let (info, samples) = load_samples(&cfg);
+                                    let st = compute_battery_stats(
+                                        &samples,
+                                        unix_now(),
+                                        local_utc_offset_secs(),
+                                    );
+                                    (info, st)
+                                })
+                                .await;
+                            if weak
+                                .update(cx, |this, cx| {
+                                    this.battery_storage = storage;
+                                    this.battery_stats = stats;
+                                    cx.notify();
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    None => break,
+                    _ => {}
                 }
-            } else if weak.upgrade().is_none() {
-                break;
             }
         })
         .detach();
@@ -404,11 +505,13 @@ impl SettingsView {
     }
 
     fn build_rule_choices(config: &AppConfig) -> Vec<RuleProfileChoice> {
+        let lang = config.lang();
         let mut items = Vec::with_capacity(config.profile_count() + 1);
         items.push(RuleProfileChoice {
             value: None,
             label: format!(
-                "Perfil Games ({})",
+                "{} ({})",
+                tr(lang, "Perfil Games", "Games Profile"),
                 config.profile_name(config.game_profile)
             )
             .into(),
@@ -495,11 +598,20 @@ impl SettingsView {
         }
     }
 
+    fn lang(&self) -> Lang {
+        self.config.lang()
+    }
+
     fn save_config(&mut self) {
+        let lang = self.lang();
         if let Err(e) = self.config.save() {
-            self.set_toast(format!("Erro ao salvar: {e}"));
+            self.set_toast(format!("{}: {e}", tr(lang, "Erro ao salvar", "Save error")));
         } else {
-            self.set_toast("Alterações salvas e sincronizadas com a bandeja.");
+            self.set_toast(tr(
+                lang,
+                "Alterações salvas e sincronizadas com a bandeja.",
+                "Changes saved and synced to the system tray.",
+            ));
         }
     }
 
@@ -511,6 +623,46 @@ impl SettingsView {
         format!("{} (0{})", self.config.profile_name(idx), idx + 1)
     }
 
+    fn refresh_battery_stats(&mut self, cx: &mut Context<Self>) {
+        let cfg = self.config.clone();
+        cx.spawn(async move |weak, cx| {
+            let (storage, stats) = cx
+                .background_executor()
+                .spawn(async move {
+                    let (info, samples) = load_samples(&cfg);
+                    let st = compute_battery_stats(&samples, unix_now(), local_utc_offset_secs());
+                    (info, st)
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.battery_storage = storage;
+                this.battery_stats = stats;
+                let lang = this.lang();
+                this.set_toast(tr(
+                    lang,
+                    "Estatísticas de bateria atualizadas.",
+                    "Battery statistics refreshed.",
+                ));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn save_battery_sync_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.battery_sync_input.read(cx).value().trim().to_string();
+        self.config.battery_sync_path = if raw.is_empty() { None } else { Some(raw) };
+        self.save_config();
+        let (storage, samples) = load_samples(&self.config);
+        self.battery_storage = storage;
+        self.battery_stats = compute_battery_stats(&samples, unix_now(), local_utc_offset_secs());
+        if self.config.battery_sync_path.is_none() {
+            self.battery_sync_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        cx.notify();
+    }
+
     fn refresh_processes(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |weak, cx| {
             let procs = cx
@@ -519,7 +671,12 @@ impl SettingsView {
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 this.running_procs = procs;
-                this.set_toast("Lista de processos atualizada.");
+                let lang = this.lang();
+                this.set_toast(tr(
+                    lang,
+                    "Lista de processos atualizada.",
+                    "Process list refreshed.",
+                ));
                 cx.notify();
             });
         })
@@ -537,7 +694,11 @@ impl SettingsView {
             .iter()
             .any(|r| process_matches_rule(&r.process_name, &proc_name))
         {
-            self.set_toast(format!("Já existe uma regra para {proc_name}."));
+            let msg = match self.lang() {
+                Lang::Pt => format!("Já existe uma regra para {proc_name}."),
+                Lang::En => format!("A rule for {proc_name} already exists."),
+            };
+            self.set_toast(msg);
             cx.notify();
             return;
         }
@@ -592,9 +753,15 @@ impl SettingsView {
         if self.update_busy {
             return;
         }
+        let lang = self.lang();
         self.update_busy = true;
         self.update_status = UpdateStatusKind::Checking;
-        self.update_message = "Consultando GitHub Releases...".into();
+        self.update_message = tr(
+            lang,
+            "Consultando GitHub Releases...",
+            "Checking GitHub Releases...",
+        )
+        .into();
         cx.notify();
 
         cx.spawn(async move |weak, cx| {
@@ -603,23 +770,34 @@ impl SettingsView {
                 .spawn(async move { check_for_update() })
                 .await;
             let _ = weak.update(cx, |this, cx| {
+                let lang = this.lang();
                 this.update_busy = false;
                 match res {
                     Ok(Some(info)) => {
                         this.update_status = UpdateStatusKind::Available;
-                        this.update_message =
-                            format!("Nova versão disponível: v{}", info.version).into();
+                        this.update_message = match lang {
+                            Lang::Pt => format!("Nova versão disponível: v{}", info.version),
+                            Lang::En => format!("New version available: v{}", info.version),
+                        }
+                        .into();
                         this.update_info = Some(info);
                     }
                     Ok(None) => {
                         this.update_status = UpdateStatusKind::UpToDate;
-                        this.update_message =
-                            format!("Versão atualizada (v{CURRENT_VERSION}).").into();
+                        this.update_message = match lang {
+                            Lang::Pt => format!("Versão atualizada (v{CURRENT_VERSION})."),
+                            Lang::En => format!("Up to date (v{CURRENT_VERSION})."),
+                        }
+                        .into();
                         this.update_info = None;
                     }
                     Err(e) => {
                         this.update_status = UpdateStatusKind::Error;
-                        this.update_message = format!("Erro ao verificar: {e}").into();
+                        this.update_message = match lang {
+                            Lang::Pt => format!("Erro ao verificar: {e}"),
+                            Lang::En => format!("Check failed: {e}"),
+                        }
+                        .into();
                     }
                 }
                 cx.notify();
@@ -632,9 +810,14 @@ impl SettingsView {
         if self.update_busy {
             return;
         }
+        let lang = self.lang();
         self.update_busy = true;
         self.update_status = UpdateStatusKind::Checking;
-        self.update_message = format!("Baixando e instalando v{}...", info.version).into();
+        self.update_message = match lang {
+            Lang::Pt => format!("Baixando e instalando v{}...", info.version),
+            Lang::En => format!("Downloading and installing v{}...", info.version),
+        }
+        .into();
         cx.notify();
 
         cx.spawn(async move |weak, cx| {
@@ -643,12 +826,17 @@ impl SettingsView {
                 .spawn(async move { download_and_install(&info) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
+                let lang = this.lang();
                 this.update_busy = false;
                 match res {
                     Ok(restart) => {
                         this.update_status = UpdateStatusKind::UpToDate;
-                        this.update_message =
-                            "Atualização iniciada. O aplicativo será reiniciado.".into();
+                        this.update_message = tr(
+                            lang,
+                            "Atualização iniciada. O aplicativo será reiniciado.",
+                            "Update started. The application will restart.",
+                        )
+                        .into();
                         cx.notify();
                         if restart {
                             cx.quit();
@@ -656,7 +844,11 @@ impl SettingsView {
                     }
                     Err(e) => {
                         this.update_status = UpdateStatusKind::Error;
-                        this.update_message = format!("Erro ao instalar: {e}").into();
+                        this.update_message = match lang {
+                            Lang::Pt => format!("Erro ao instalar: {e}"),
+                            Lang::En => format!("Install error: {e}"),
+                        }
+                        .into();
                         cx.notify();
                     }
                 }
@@ -666,6 +858,7 @@ impl SettingsView {
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.lang();
         let mono = cx.theme().mono_font_family.clone();
 
         h_flex()
@@ -701,7 +894,7 @@ impl SettingsView {
                     .h_full()
                     .items_center()
                     .gap_5()
-                    .children(SettingsTab::ALL.iter().enumerate().map(|(i, &(tab_kind, label))| {
+                    .children(SettingsTab::ALL.iter().enumerate().map(|(i, &tab_kind)| {
                         let active = self.tab == tab_kind;
                         div()
                             .id(("nav-tab", i))
@@ -723,12 +916,14 @@ impl SettingsView {
                                 rgb(COLOR_MUTED)
                             })
                             .when(!active, |el| el.hover(|s| s.text_color(rgb(COLOR_INK_2))))
-                            .child(label)
+                            .child(tab_kind.label(lang))
                             .on_click(cx.listener(move |this, _ev, _window, cx| {
                                 if this.tab != tab_kind {
                                     this.tab = tab_kind;
                                     if tab_kind == SettingsTab::GamesAndApps {
                                         this.refresh_processes(cx);
+                                    } else if tab_kind == SettingsTab::Battery {
+                                        this.refresh_battery_stats(cx);
                                     }
                                     cx.notify();
                                 }
@@ -738,12 +933,20 @@ impl SettingsView {
     }
 
     fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.lang();
         let toast_text: SharedString = self
             .status_toast
             .as_ref()
             .filter(|(_, t)| t.elapsed() < Duration::from_secs(5))
             .map(|(s, _)| s.clone())
-            .unwrap_or_else(|| "Alterações aplicadas automaticamente ao ícone da bandeja.".into());
+            .unwrap_or_else(|| {
+                tr(
+                    lang,
+                    "Alterações aplicadas automaticamente ao ícone da bandeja.",
+                    "Changes are applied automatically to the system tray.",
+                )
+                .into()
+            });
 
         h_flex()
             .w_full()
@@ -763,7 +966,7 @@ impl SettingsView {
             .child(
                 Button::new("close-settings")
                     .small()
-                    .label("Fechar")
+                    .label(tr(lang, "Fechar", "Close"))
                     .on_click(cx.listener(|_this, _ev, window, cx| {
                         window.remove_window();
                         cx.quit();
@@ -772,6 +975,7 @@ impl SettingsView {
     }
 
     fn render_profiles_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.lang();
         let mono = cx.theme().mono_font_family.clone();
         let count = self.config.profile_count();
         let mut profile_rows = Vec::with_capacity(count);
@@ -871,6 +1075,7 @@ impl SettingsView {
 
         let is_mouse_ring = self.config.icon_style == IconStyle::MouseRing;
         let is_minimal = self.config.icon_style == IconStyle::MinimalBadge;
+        let lang_pref = self.config.language;
 
         v_flex()
             .w_full()
@@ -881,8 +1086,12 @@ impl SettingsView {
                     .w_full()
                     .gap_2p5()
                     .child(section_head(
-                        "Perfis padrão da automação",
-                        "Define qual perfil roda normalmente no Desktop e qual assume ao abrir um jogo.",
+                        tr(lang, "Perfis padrão da automação", "Default automation profiles"),
+                        tr(
+                            lang,
+                            "Define qual perfil roda normalmente no Desktop e qual assume ao abrir um jogo.",
+                            "Choose which profile runs on the Desktop and which activates when a game opens.",
+                        ),
                     ))
                     .child(
                         h_flex()
@@ -907,7 +1116,11 @@ impl SettingsView {
                                                     .text_xs()
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(rgb(COLOR_MUTED))
-                                                    .child("Perfil para Desktop"),
+                                                    .child(tr(
+                                                        lang,
+                                                        "Perfil para Desktop",
+                                                        "Desktop profile",
+                                                    )),
                                             )
                                             .child(
                                                 div()
@@ -936,7 +1149,11 @@ impl SettingsView {
                                                     .text_xs()
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(rgb(COLOR_MUTED))
-                                                    .child("Perfil para Games"),
+                                                    .child(tr(
+                                                        lang,
+                                                        "Perfil para Games",
+                                                        "Games profile",
+                                                    )),
                                             )
                                             .child(
                                                 div()
@@ -961,8 +1178,12 @@ impl SettingsView {
                     .border_t_1()
                     .border_color(rgb(COLOR_RULE))
                     .child(section_head(
-                        "Perfis e cores",
-                        "Clique na cor para abrir o seletor completo ou escolha um preset rápido.",
+                        tr(lang, "Perfis e cores", "Profiles & colors"),
+                        tr(
+                            lang,
+                            "Clique na cor para abrir o seletor completo ou escolha um preset rápido.",
+                            "Click the color swatch for the full picker or pick a quick preset.",
+                        ),
                     ))
                     .child(
                         v_flex()
@@ -981,8 +1202,12 @@ impl SettingsView {
                     .border_t_1()
                     .border_color(rgb(COLOR_RULE))
                     .child(section_head(
-                        "Bandeja e sistema",
-                        "Aparência do ícone na barra do sistema e integração nativa.",
+                        tr(lang, "Bandeja e sistema", "Tray & system"),
+                        tr(
+                            lang,
+                            "Aparência do ícone na barra do sistema, idioma e integração nativa.",
+                            "Tray icon style, language, and native OS integration.",
+                        ),
                     ))
                     .child(
                         v_flex()
@@ -1005,13 +1230,21 @@ impl SettingsView {
                                                 div()
                                                     .text_sm()
                                                     .text_color(rgb(COLOR_INK))
-                                                    .child("Estilo do ícone"),
+                                                    .child(tr(
+                                                        lang,
+                                                        "Estilo do ícone",
+                                                        "Tray icon style",
+                                                    )),
                                             )
                                             .child(
                                                 div()
                                                     .text_xs()
                                                     .text_color(rgb(COLOR_MUTED))
-                                                    .child("Renderização vetorial multi-DPI."),
+                                                    .child(tr(
+                                                        lang,
+                                                        "Renderização vetorial multi-DPI.",
+                                                        "Multi-DPI vector rendering.",
+                                                    )),
                                             ),
                                     )
                                     .child(
@@ -1021,7 +1254,7 @@ impl SettingsView {
                                             .rounded(px(2.))
                                             .child(segment_option(
                                                 "style-mouse-ring",
-                                                "Mouse ATK",
+                                                tr(lang, "Mouse ATK", "ATK Mouse"),
                                                 is_mouse_ring,
                                                 true,
                                                 cx.listener(|this, _ev, _window, cx| {
@@ -1036,7 +1269,7 @@ impl SettingsView {
                                             ))
                                             .child(segment_option(
                                                 "style-minimal-badge",
-                                                "Minimalista",
+                                                tr(lang, "Minimalista", "Minimal"),
                                                 is_minimal,
                                                 false,
                                                 cx.listener(|this, _ev, _window, cx| {
@@ -1052,10 +1285,100 @@ impl SettingsView {
                                             )),
                                     ),
                             )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .py_2p5()
+                                    .border_b_1()
+                                    .border_color(rgb(COLOR_RULE_2))
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        v_flex()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(rgb(COLOR_INK))
+                                                    .child(tr(lang, "Idioma", "Language")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(COLOR_MUTED))
+                                                    .child(tr(
+                                                        lang,
+                                                        "Detecta automaticamente o idioma do sistema.",
+                                                        "Automatically detects your operating system language.",
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .border_1()
+                                            .border_color(rgb(COLOR_RULE))
+                                            .rounded(px(2.))
+                                            .child(segment_option(
+                                                "lang-auto",
+                                                "Auto",
+                                                lang_pref == LanguagePreference::Auto,
+                                                true,
+                                                cx.listener(|this, _ev, window, cx| {
+                                                    if this.config.language
+                                                        != LanguagePreference::Auto
+                                                    {
+                                                        this.config.language =
+                                                            LanguagePreference::Auto;
+                                                        this.save_config();
+                                                        this.refresh_profile_selects(window, cx);
+                                                        cx.notify();
+                                                    }
+                                                }),
+                                            ))
+                                            .child(segment_option(
+                                                "lang-pt",
+                                                "Português",
+                                                lang_pref == LanguagePreference::Pt,
+                                                true,
+                                                cx.listener(|this, _ev, window, cx| {
+                                                    if this.config.language
+                                                        != LanguagePreference::Pt
+                                                    {
+                                                        this.config.language =
+                                                            LanguagePreference::Pt;
+                                                        this.save_config();
+                                                        this.refresh_profile_selects(window, cx);
+                                                        cx.notify();
+                                                    }
+                                                }),
+                                            ))
+                                            .child(segment_option(
+                                                "lang-en",
+                                                "English",
+                                                lang_pref == LanguagePreference::En,
+                                                false,
+                                                cx.listener(|this, _ev, window, cx| {
+                                                    if this.config.language
+                                                        != LanguagePreference::En
+                                                    {
+                                                        this.config.language =
+                                                            LanguagePreference::En;
+                                                        this.save_config();
+                                                        this.refresh_profile_selects(window, cx);
+                                                        cx.notify();
+                                                    }
+                                                }),
+                                            )),
+                                    ),
+                            )
                             .child(ruled_toggle_row(
                                 "toggle-battery-ring",
-                                "Anel de bateria no ícone",
-                                "Exibe o nível de carga ao redor do ícone na bandeja.",
+                                tr(lang, "Anel de bateria no ícone", "Battery ring on tray icon"),
+                                tr(
+                                    lang,
+                                    "Exibe o nível de carga ao redor do ícone na bandeja.",
+                                    "Displays the charge level around the system tray icon.",
+                                ),
                                 self.config.show_battery_ring,
                                 false,
                                 cx.listener(|this, checked: &bool, _window, cx| {
@@ -1067,8 +1390,16 @@ impl SettingsView {
                             .when(cfg!(target_os = "linux"), |el| {
                                 el.child(ruled_toggle_row(
                                     "toggle-kde-osd",
-                                    "Aviso OSD no KDE ao trocar de perfil",
-                                    "Mostra indicação nativa do Plasma nas trocas de perfil.",
+                                    tr(
+                                        lang,
+                                        "Aviso OSD no KDE ao trocar de perfil",
+                                        "KDE OSD on profile switch",
+                                    ),
+                                    tr(
+                                        lang,
+                                        "Mostra indicação nativa do Plasma nas trocas de perfil.",
+                                        "Shows a native Plasma overlay whenever the profile changes.",
+                                    ),
                                     self.config.show_osd,
                                     false,
                                     cx.listener(|this, checked: &bool, _window, cx| {
@@ -1079,8 +1410,16 @@ impl SettingsView {
                                 ))
                                 .child(ruled_toggle_row(
                                     "toggle-low-bat",
-                                    "Notificar bateria baixa (≤ 15%)",
-                                    "Envia alerta do sistema quando o mouse precisar carregar.",
+                                    tr(
+                                        lang,
+                                        "Notificar bateria baixa (≤ 15%)",
+                                        "Low battery alert (≤ 15%)",
+                                    ),
+                                    tr(
+                                        lang,
+                                        "Envia alerta do sistema quando o mouse precisar carregar.",
+                                        "Sends a desktop notification when the mouse needs charging.",
+                                    ),
                                     self.config.low_battery_notify,
                                     false,
                                     cx.listener(|this, checked: &bool, _window, cx| {
@@ -1092,17 +1431,26 @@ impl SettingsView {
                             })
                             .child(ruled_toggle_row(
                                 "toggle-autostart",
-                                "Iniciar com o sistema",
-                                "Abre o ATK Status na bandeja automaticamente ao fazer login.",
+                                tr(lang, "Iniciar com o sistema", "Start on login"),
+                                tr(
+                                    lang,
+                                    "Abre o ATK Status na bandeja automaticamente ao fazer login.",
+                                    "Automatically launches ATK Status in the tray when you sign in.",
+                                ),
                                 self.autostart,
                                 false,
                                 cx.listener(|this, checked: &bool, _window, cx| {
+                                    let lang = this.lang();
                                     this.autostart = *checked;
                                     if let Err(e) = set_autostart(this.autostart) {
                                         this.autostart = is_autostart_enabled();
                                         this.set_toast(format!("Autostart: {e}"));
                                     } else {
-                                        this.set_toast("Autostart atualizado.");
+                                        this.set_toast(tr(
+                                            lang,
+                                            "Autostart atualizado.",
+                                            "Autostart updated.",
+                                        ));
                                     }
                                     cx.notify();
                                 }),
@@ -1112,6 +1460,7 @@ impl SettingsView {
     }
 
     fn render_games_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.lang();
         let mono = cx.theme().mono_font_family.clone();
         let live_match = evaluate_rules(&self.config, &self.running_procs);
         let can_add_manual = !self.manual_proc_input.read(cx).value().trim().is_empty();
@@ -1242,10 +1591,13 @@ impl SettingsView {
                             .items_center()
                             .gap_2p5()
                             .when(is_auto_game && !already_ignored, |el| {
-                                el.child(hairline_tag("Jogo", COLOR_SUCCESS))
+                                el.child(hairline_tag(tr(lang, "Jogo", "Game"), COLOR_SUCCESS))
                             })
                             .when(already_ignored, |el| {
-                                el.child(hairline_tag("Ignorado", COLOR_MUTED_2))
+                                el.child(hairline_tag(
+                                    tr(lang, "Ignorado", "Ignored"),
+                                    COLOR_MUTED_2,
+                                ))
                             })
                             .child(
                                 v_flex()
@@ -1282,7 +1634,7 @@ impl SettingsView {
                                     Button::new(("ignore-proc", i))
                                         .ghost()
                                         .xsmall()
-                                        .label("Ignorar")
+                                        .label(tr(lang, "Ignorar", "Ignore"))
                                         .on_click(cx.listener(move |this, _ev, _window, cx| {
                                             this.config
                                                 .ignored_processes
@@ -1297,7 +1649,7 @@ impl SettingsView {
                                     Button::new(("restore-proc", i))
                                         .ghost()
                                         .xsmall()
-                                        .label("Restaurar")
+                                        .label(tr(lang, "Restaurar", "Restore"))
                                         .on_click(cx.listener(move |this, _ev, _window, cx| {
                                             this.config.ignored_processes.retain(|ig| {
                                                 !process_matches_rule(ig, &name_for_restore)
@@ -1308,12 +1660,13 @@ impl SettingsView {
                                 )
                             })
                             .child(if already_rule {
-                                hairline_tag("Na lista", COLOR_ACCENT_2).into_any_element()
+                                hairline_tag(tr(lang, "Na lista", "Added"), COLOR_ACCENT_2)
+                                    .into_any_element()
                             } else {
                                 Button::new(("add-proc-rule", i))
                                     .xsmall()
                                     .icon(IconName::Plus)
-                                    .label("Regra")
+                                    .label(tr(lang, "Regra", "Rule"))
                                     .on_click(cx.listener(move |this, _ev, window, cx| {
                                         this.add_rule_for_process(
                                             name_for_rule.clone(),
@@ -1353,14 +1706,17 @@ impl SettingsView {
                                 Some(m) => {
                                     let target = self.profile_label(m.target_profile);
                                     let kind = if m.is_custom_rule {
-                                        "Regra ativa"
+                                        tr(lang, "Regra ativa", "Active rule")
                                     } else {
-                                        "Jogo detectado"
+                                        tr(lang, "Jogo detectado", "Game detected")
                                     };
                                     h_flex()
                                         .items_center()
                                         .gap_2p5()
-                                        .child(hairline_tag("Ativo", COLOR_ACCENT))
+                                        .child(hairline_tag(
+                                            tr(lang, "Ativo", "Active"),
+                                            COLOR_ACCENT,
+                                        ))
                                         .child(
                                             div()
                                                 .text_sm()
@@ -1382,9 +1738,14 @@ impl SettingsView {
                                             div()
                                                 .text_sm()
                                                 .text_color(rgb(COLOR_MUTED))
-                                                .child(format!(
-                                                    "Nenhum jogo ou regra aberto agora — usando {desktop}"
-                                                )),
+                                                .child(match lang {
+                                                    Lang::Pt => format!(
+                                                        "Nenhum jogo ou regra aberto agora — usando {desktop}"
+                                                    ),
+                                                    Lang::En => format!(
+                                                        "No game or rule active right now — using {desktop}"
+                                                    ),
+                                                }),
                                         )
                                         .into_any_element()
                                 }
@@ -1393,7 +1754,7 @@ impl SettingsView {
                                 Button::new("refresh-procs")
                                     .small()
                                     .icon(IconName::RefreshCw)
-                                    .label("Atualizar")
+                                    .label(tr(lang, "Atualizar", "Refresh"))
                                     .on_click(cx.listener(|this, _ev, _window, cx| {
                                         this.refresh_processes(cx);
                                     })),
@@ -1406,8 +1767,12 @@ impl SettingsView {
                             .border_color(rgb(COLOR_RULE_2))
                             .child(ruled_toggle_row(
                                 "toggle-auto-switch",
-                                "Troca automática de perfil",
-                                "Alterna o perfil do mouse conforme o jogo ou programa aberto.",
+                                tr(lang, "Troca automática de perfil", "Automatic profile switching"),
+                                tr(
+                                    lang,
+                                    "Alterna o perfil do mouse conforme o jogo ou programa aberto.",
+                                    "Automatically switches mouse profile based on running games or apps.",
+                                ),
                                 self.config.auto_switch_enabled,
                                 false,
                                 cx.listener(|this, checked: &bool, _window, cx| {
@@ -1418,8 +1783,12 @@ impl SettingsView {
                             ))
                             .child(ruled_toggle_row(
                                 "toggle-auto-detect",
-                                "Detectar jogos automaticamente",
-                                "Steam, Epic Games, Riot, Xbox, GOG, Lutris, Heroic, Wine/Proton e Unreal.",
+                                tr(lang, "Detectar jogos automaticamente", "Auto-detect games"),
+                                tr(
+                                    lang,
+                                    "Steam, Epic Games, Riot, Xbox, GOG, Lutris, Heroic, Wine/Proton e Unreal.",
+                                    "Steam, Epic Games, Riot, Xbox, GOG, Lutris, Heroic, Wine/Proton & Unreal.",
+                                ),
                                 self.config.auto_detect_games,
                                 !self.config.auto_switch_enabled,
                                 cx.listener(|this, checked: &bool, _window, cx| {
@@ -1438,8 +1807,12 @@ impl SettingsView {
                     .border_t_1()
                     .border_color(rgb(COLOR_RULE))
                     .child(section_head(
-                        "Regras personalizadas",
-                        "Defina um perfil específico para qualquer jogo ou aplicativo.",
+                        tr(lang, "Regras personalizadas", "Custom rules"),
+                        tr(
+                            lang,
+                            "Defina um perfil específico para qualquer jogo ou aplicativo.",
+                            "Assign a dedicated profile to any game or desktop application.",
+                        ),
                     ))
                     .child(
                         h_flex()
@@ -1462,7 +1835,7 @@ impl SettingsView {
                                     .primary()
                                     .small()
                                     .icon(IconName::Plus)
-                                    .label("Adicionar")
+                                    .label(tr(lang, "Adicionar", "Add"))
                                     .disabled(!can_add_manual)
                                     .on_click(cx.listener(|this, _ev, window, cx| {
                                         this.add_manual_rule(window, cx);
@@ -1475,7 +1848,11 @@ impl SettingsView {
                             .py_3()
                             .text_xs()
                             .text_color(rgb(COLOR_MUTED_2))
-                            .child("Nenhuma regra personalizada ainda. Digite um executável acima ou escolha um programa aberto abaixo.")
+                            .child(tr(
+                                lang,
+                                "Nenhuma regra personalizada ainda. Digite um executável acima ou escolha um programa aberto abaixo.",
+                                "No custom rules yet. Type an executable above or pick a running program below.",
+                            ))
                             .into_any_element()
                     } else {
                         div()
@@ -1510,7 +1887,11 @@ impl SettingsView {
                                             .text_sm()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(COLOR_INK))
-                                            .child("Programas abertos agora"),
+                                            .child(tr(
+                                                lang,
+                                                "Programas abertos agora",
+                                                "Currently running programs",
+                                            )),
                                     )
                                     .child(
                                         div()
@@ -1538,7 +1919,7 @@ impl SettingsView {
                                     )
                                     .child(
                                         Checkbox::new("show-system-procs")
-                                            .label("Sistema")
+                                            .label(tr(lang, "Sistema", "System"))
                                             .checked(self.show_system_procs)
                                             .on_click(cx.listener(
                                                 |this, checked: &bool, _window, cx| {
@@ -1555,7 +1936,11 @@ impl SettingsView {
                             .py_3()
                             .text_xs()
                             .text_color(rgb(COLOR_MUTED_2))
-                            .child("Nenhum processo encontrado com este filtro.")
+                            .child(tr(
+                                lang,
+                                "Nenhum processo encontrado com este filtro.",
+                                "No running processes match this filter.",
+                            ))
                             .into_any_element()
                     } else {
                         div()
@@ -1570,11 +1955,646 @@ impl SettingsView {
             )
     }
 
+    fn render_battery_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.lang();
+        let mono = cx.theme().mono_font_family.clone();
+        let s = &self.battery_stats;
+        let storage = &self.battery_storage;
+
+        let cur_lvl_text = s
+            .current_level
+            .map(|l| format!("{l}%"))
+            .unwrap_or_else(|| "--".into());
+        let cur_sub_text = if s.is_charging {
+            tr(lang, "Carregando agora", "Charging now").to_string()
+        } else if let Some(mv) = s.current_mv {
+            format!(
+                "{mv} mV · {}",
+                s.last_os
+                    .as_deref()
+                    .map(pretty_os_name)
+                    .unwrap_or_else(|| tr(lang, "sem dados", "no data"))
+            )
+        } else if let Some(ref os) = s.last_os {
+            format!(
+                "{}: {}",
+                tr(lang, "Último registro", "Last sample"),
+                pretty_os_name(os)
+            )
+        } else {
+            tr(lang, "Aguardando primeira leitura", "Waiting for first reading").to_string()
+        };
+
+        let drain_text = s
+            .drain_per_hour_active
+            .map(|r| format!("{r:.2}%/h"))
+            .unwrap_or_else(|| "--".into());
+        let drain_sub = if s.drain_per_hour_active.is_some() {
+            tr(lang, "média em uso ativo", "avg during active use")
+        } else {
+            tr(lang, "coletando amostras...", "collecting samples...")
+        };
+
+        let rem_text = s
+            .est_remaining_hours
+            .map(|h| format!("~{}", format_hours_estimate(h)))
+            .unwrap_or_else(|| "--".into());
+        let rem_sub = s
+            .est_full_charge_hours
+            .map(|h| format!("100% ≈ {}", format_hours_estimate(h)))
+            .unwrap_or_else(|| {
+                tr(lang, "após primeira queda", "after first drop").to_string()
+            });
+
+        let total_time_text = format_duration_hm(s.total_active_secs);
+        let cycle_time_sub = format!(
+            "{}: {}",
+            tr(lang, "ciclo atual", "current cycle"),
+            format_duration_hm(s.cycle_active_secs)
+        );
+
+        // Weekday bar chart scaling: prefer drain %, fallback to active_secs if drain is 0
+        let max_drain = s
+            .weekday_stats
+            .iter()
+            .map(|w| w.drain_pct)
+            .max()
+            .unwrap_or(0);
+        let max_secs = s
+            .weekday_stats
+            .iter()
+            .map(|w| w.active_secs)
+            .max()
+            .unwrap_or(0);
+        let use_drain_bars = max_drain > 0;
+
+        let mut weekday_cols = Vec::with_capacity(7);
+        for w in &s.weekday_stats {
+            let is_today = w.weekday_idx == s.today_weekday_idx;
+            let ratio = if use_drain_bars {
+                w.drain_pct as f32 / max_drain.max(1) as f32
+            } else if max_secs > 0 {
+                w.active_secs as f32 / max_secs as f32
+            } else {
+                0.0
+            };
+            let bar_h = if ratio > 0.0 {
+                (ratio * 84.0).clamp(6.0, 84.0)
+            } else {
+                2.0
+            };
+            let bar_color = if ratio <= 0.0 {
+                COLOR_RULE
+            } else if is_today || (use_drain_bars && w.drain_pct == max_drain) {
+                COLOR_ACCENT
+            } else {
+                COLOR_ACCENT_2
+            };
+
+            let top_val = if use_drain_bars {
+                if w.drain_pct > 0 {
+                    format!("{}%", w.drain_pct)
+                } else {
+                    "0%".into()
+                }
+            } else {
+                format_duration_hm(w.active_secs)
+            };
+
+            weekday_cols.push(
+                v_flex()
+                    .flex_1()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .text_color(if ratio > 0.0 {
+                                rgb(COLOR_INK_2)
+                            } else {
+                                rgb(COLOR_MUTED_2)
+                            })
+                            .child(top_val),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(88.))
+                            .flex()
+                            .items_end()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .w(px(26.))
+                                    .h(px(bar_h))
+                                    .rounded(px(2.))
+                                    .bg(rgb(bar_color)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if is_today {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if is_today {
+                                rgb(COLOR_INK)
+                            } else {
+                                rgb(COLOR_MUTED)
+                            })
+                            .child(w.label(lang)),
+                    )
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .text_color(rgb(COLOR_MUTED_2))
+                            .child(format_duration_hm(w.active_secs)),
+                    ),
+            );
+        }
+
+        // Linux vs Windows split percentages
+        let os_total = (s.total_linux_secs + s.total_windows_secs).max(1);
+        let linux_pct = ((s.total_linux_secs as f64 / os_total as f64) * 100.0).round() as u32;
+        let win_pct = if s.total_linux_secs + s.total_windows_secs == 0 {
+            0
+        } else {
+            100u32.saturating_sub(linux_pct)
+        };
+        let linux_flex = (s.total_linux_secs as f32).max(0.0);
+        let win_flex = (s.total_windows_secs as f32).max(0.0);
+
+        let cycle_drop_str = match (s.cycle_start_level, s.current_level) {
+            (Some(start), Some(cur)) => format!("{start}% → {cur}% (-{}%)", s.cycle_drain_pct),
+            _ => "--".into(),
+        };
+
+        // Recent 7-day rows
+        let mut daily_rows = Vec::with_capacity(s.daily_stats.len());
+        for d in s.daily_stats.iter().rev() {
+            let has_data = d.active_secs > 0 || d.drain_pct > 0;
+            let os_split = if d.linux_secs > 0 && d.windows_secs > 0 {
+                format!(
+                    "Linux {} / Win {}",
+                    format_duration_hm(d.linux_secs),
+                    format_duration_hm(d.windows_secs)
+                )
+            } else if d.linux_secs > 0 {
+                format!("Linux {}", format_duration_hm(d.linux_secs))
+            } else if d.windows_secs > 0 {
+                format!("Windows {}", format_duration_hm(d.windows_secs))
+            } else {
+                "—".into()
+            };
+
+            daily_rows.push(
+                h_flex()
+                    .w_full()
+                    .py_1p5()
+                    .px_2()
+                    .border_b_1()
+                    .border_color(rgb(COLOR_RULE_2))
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .w(px(54.))
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .text_color(if has_data {
+                                rgb(COLOR_INK)
+                            } else {
+                                rgb(COLOR_MUTED_2)
+                            })
+                            .child(d.date_label.clone()),
+                    )
+                    .child(
+                        div()
+                            .w(px(40.))
+                            .text_xs()
+                            .text_color(rgb(COLOR_MUTED))
+                            .child(d.weekday_label(lang)),
+                    )
+                    .child(
+                        div()
+                            .w(px(86.))
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .text_color(if has_data {
+                                rgb(COLOR_INK_2)
+                            } else {
+                                rgb(COLOR_MUTED_2)
+                            })
+                            .child(format_duration_hm(d.active_secs)),
+                    )
+                    .child(
+                        div()
+                            .w(px(64.))
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .text_color(if d.drain_pct > 0 {
+                                rgb(COLOR_ACCENT)
+                            } else {
+                                rgb(COLOR_MUTED_2)
+                            })
+                            .child(if d.drain_pct > 0 {
+                                format!("-{}%", d.drain_pct)
+                            } else {
+                                "0%".into()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .text_color(rgb(COLOR_MUTED))
+                            .truncate()
+                            .child(os_split),
+                    ),
+            );
+        }
+
+        let confirm_clear_active = self
+            .confirm_clear_battery
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+
+        v_flex()
+            .w_full()
+            .gap_6()
+            // 4-Column Rim Telemetry Strip
+            .child(
+                h_flex()
+                    .w_full()
+                    .bg(rgb(COLOR_PAPER_2))
+                    .border_1()
+                    .border_color(rgb(COLOR_RULE))
+                    .rounded(px(2.))
+                    .child(metric_cell(
+                        tr(lang, "Bateria atual", "Current battery"),
+                        cur_lvl_text,
+                        cur_sub_text,
+                        if s.is_charging {
+                            COLOR_SUCCESS
+                        } else {
+                            COLOR_INK
+                        },
+                        true,
+                        mono.clone(),
+                    ))
+                    .child(metric_cell(
+                        tr(lang, "Consumo / hora", "Drain / hour"),
+                        drain_text,
+                        drain_sub.into(),
+                        COLOR_INK,
+                        true,
+                        mono.clone(),
+                    ))
+                    .child(metric_cell(
+                        tr(lang, "Autonomia restante", "Est. remaining"),
+                        rem_text,
+                        rem_sub,
+                        COLOR_ACCENT,
+                        true,
+                        mono.clone(),
+                    ))
+                    .child(metric_cell(
+                        tr(lang, "Tempo ativo total", "Total active time"),
+                        total_time_text,
+                        cycle_time_sub,
+                        COLOR_ACCENT_2,
+                        false,
+                        mono.clone(),
+                    )),
+            )
+            // Weekday Consumption Bar Chart
+            .child(
+                v_flex()
+                    .w_full()
+                    .pt_4()
+                    .border_t_1()
+                    .border_color(rgb(COLOR_RULE))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(section_head(
+                                tr(lang, "Consumo por dia da semana", "Consumption by day of week"),
+                                tr(
+                                    lang,
+                                    "Porcentagem drenada e tempo ativo somados entre Linux e Windows.",
+                                    "Battery percentage drained and active hours combined across Linux & Windows.",
+                                ),
+                            ))
+                            .child(
+                                Button::new("refresh-battery-stats")
+                                    .small()
+                                    .icon(IconName::RefreshCw)
+                                    .label(tr(lang, "Atualizar", "Refresh"))
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        this.refresh_battery_stats(cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .mt_3()
+                            .px_3()
+                            .py_3p5()
+                            .bg(rgb(COLOR_PAPER_2))
+                            .border_1()
+                            .border_color(rgb(COLOR_RULE))
+                            .rounded(px(2.))
+                            .items_end()
+                            .gap_2()
+                            .children(weekday_cols),
+                    ),
+            )
+            // Current Cycle + Linux vs Windows Breakdown
+            .child(
+                v_flex()
+                    .w_full()
+                    .pt_4()
+                    .border_t_1()
+                    .border_color(rgb(COLOR_RULE))
+                    .child(section_head(
+                        tr(
+                            lang,
+                            "Ciclo atual e divisão por sistema",
+                            "Current cycle & OS breakdown",
+                        ),
+                        tr(
+                            lang,
+                            "Tempo real com o mouse ativo (ignora períodos em repouso ou PC desligado).",
+                            "Real awake usage time (excludes mouse sleep and powered-off gaps).",
+                        ),
+                    ))
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .mt_3()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .h(px(6.))
+                                    .bg(rgb(COLOR_RULE_2))
+                                    .rounded(px(1.))
+                                    .overflow_hidden()
+                                    .when(linux_flex > 0.0, |el| {
+                                        el.child(
+                                            div()
+                                                .h_full()
+                                                .flex_grow(linux_flex)
+                                                .flex_basis(px(0.))
+                                                .bg(rgb(COLOR_ACCENT_2)),
+                                        )
+                                    })
+                                    .when(win_flex > 0.0, |el| {
+                                        el.child(
+                                            div()
+                                                .h_full()
+                                                .flex_grow(win_flex)
+                                                .flex_basis(px(0.))
+                                                .bg(rgb(COLOR_ACCENT)),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(color_chip(rgb(COLOR_ACCENT_2).into(), 8.0))
+                                            .child(
+                                                div()
+                                                    .font_family(mono.clone())
+                                                    .text_xs()
+                                                    .text_color(rgb(COLOR_INK_2))
+                                                    .child(format!(
+                                                        "Linux: {} ({linux_pct}%)",
+                                                        format_duration_hm(s.total_linux_secs)
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(color_chip(rgb(COLOR_ACCENT).into(), 8.0))
+                                            .child(
+                                                div()
+                                                    .font_family(mono.clone())
+                                                    .text_xs()
+                                                    .text_color(rgb(COLOR_INK_2))
+                                                    .child(format!(
+                                                        "Windows: {} ({win_pct}%)",
+                                                        format_duration_hm(s.total_windows_secs)
+                                                    )),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .mt_3()
+                            .border_t_1()
+                            .border_color(rgb(COLOR_RULE_2))
+                            .child(info_row(
+                                tr(lang, "Desde a carga", "Since charge"),
+                                match lang {
+                                    Lang::Pt => format!(
+                                        "{} decorridos · {} ativo",
+                                        format_duration_hm(s.cycle_elapsed_secs),
+                                        format_duration_hm(s.cycle_active_secs)
+                                    ),
+                                    Lang::En => format!(
+                                        "{} elapsed · {} active",
+                                        format_duration_hm(s.cycle_elapsed_secs),
+                                        format_duration_hm(s.cycle_active_secs)
+                                    ),
+                                },
+                                mono.clone(),
+                            ))
+                            .child(info_row(
+                                tr(lang, "Queda no ciclo", "Cycle drop"),
+                                cycle_drop_str,
+                                mono.clone(),
+                            ))
+                            .child(info_row(
+                                tr(lang, "Histórico", "History"),
+                                match lang {
+                                    Lang::Pt => format!(
+                                        "{} amostras · {} ciclos completos",
+                                        s.total_samples, s.completed_cycles
+                                    ),
+                                    Lang::En => format!(
+                                        "{} samples · {} completed cycles",
+                                        s.total_samples, s.completed_cycles
+                                    ),
+                                },
+                                mono.clone(),
+                            )),
+                    ),
+            )
+            // Recent 7 days table
+            .child(
+                v_flex()
+                    .w_full()
+                    .pt_4()
+                    .border_t_1()
+                    .border_color(rgb(COLOR_RULE))
+                    .child(section_head(
+                        tr(lang, "Últimos 7 dias", "Last 7 days"),
+                        tr(
+                            lang,
+                            "Resumo diário de uso ativo e consumo de bateria.",
+                            "Daily active usage and battery consumption summary.",
+                        ),
+                    ))
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .mt_2p5()
+                            .border_t_1()
+                            .border_color(rgb(COLOR_RULE_2))
+                            .children(daily_rows),
+                    ),
+            )
+            // Cross-OS Sync configuration
+            .child(
+                v_flex()
+                    .w_full()
+                    .pt_4()
+                    .border_t_1()
+                    .border_color(rgb(COLOR_RULE))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(section_head(
+                                tr(
+                                    lang,
+                                    "Sincronização Linux e Windows",
+                                    "Linux & Windows sync",
+                                ),
+                                storage.status_label(lang),
+                            ))
+                            .child(if storage.is_synced() {
+                                hairline_tag(tr(lang, "Sincronizado", "Synced"), COLOR_SUCCESS)
+                            } else {
+                                hairline_tag("Local", COLOR_MUTED)
+                            }),
+                    )
+                    .child(
+                        div()
+                            .mt_2p5()
+                            .border_t_1()
+                            .border_color(rgb(COLOR_RULE_2))
+                            .child(info_row(
+                                tr(lang, "Arquivo ativo", "Active file"),
+                                storage.active_path.display().to_string(),
+                                mono.clone(),
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .mt_3()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.battery_sync_input).small()),
+                            )
+                            .child(
+                                Button::new("save-battery-sync")
+                                    .small()
+                                    .label(tr(lang, "Salvar", "Save"))
+                                    .on_click(cx.listener(|this, _ev, window, cx| {
+                                        this.save_battery_sync_path(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("reset-battery-sync")
+                                    .ghost()
+                                    .small()
+                                    .label("Auto")
+                                    .on_click(cx.listener(|this, _ev, window, cx| {
+                                        this.battery_sync_input.update(cx, |input, cx| {
+                                            input.set_value("", window, cx);
+                                        });
+                                        this.save_battery_sync_path(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("clear-battery-history")
+                                    .ghost()
+                                    .small()
+                                    .label(if confirm_clear_active {
+                                        tr(lang, "Confirmar limpeza?", "Confirm clear?")
+                                    } else {
+                                        tr(lang, "Limpar", "Clear")
+                                    })
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        let lang = this.lang();
+                                        let confirmed = this
+                                            .confirm_clear_battery
+                                            .is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+                                        if confirmed {
+                                            this.confirm_clear_battery = None;
+                                            match clear_history(&this.config) {
+                                                Ok(()) => {
+                                                    let (storage, samples) =
+                                                        load_samples(&this.config);
+                                                    this.battery_storage = storage;
+                                                    this.battery_stats = compute_battery_stats(
+                                                        &samples,
+                                                        unix_now(),
+                                                        local_utc_offset_secs(),
+                                                    );
+                                                    this.set_toast(tr(
+                                                        lang,
+                                                        "Histórico de bateria limpo.",
+                                                        "Battery history cleared.",
+                                                    ));
+                                                }
+                                                Err(e) => this.set_toast(e),
+                                            }
+                                        } else {
+                                            this.confirm_clear_battery = Some(Instant::now());
+                                            this.set_toast(tr(
+                                                lang,
+                                                "Clique novamente em 'Confirmar limpeza?' para apagar o histórico.",
+                                                "Click 'Confirm clear?' again to wipe battery history.",
+                                            ));
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
     fn render_updates_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.lang();
         let mono = cx.theme().mono_font_family.clone();
         let exe_path = std::env::current_exe()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| "Desconhecido".into());
+            .unwrap_or_else(|_| tr(lang, "Desconhecido", "Unknown").into());
         let cfg_path = AppConfig::config_path().display().to_string();
 
         let status_color = match self.update_status {
@@ -1624,7 +2644,11 @@ impl SettingsView {
                                                 div()
                                                     .text_xs()
                                                     .text_color(rgb(COLOR_MUTED))
-                                                    .child("Interface GPUI"),
+                                                    .child(tr(
+                                                        lang,
+                                                        "Interface GPUI",
+                                                        "GPUI Interface",
+                                                    )),
                                             ),
                                     )
                                     .child(
@@ -1643,9 +2667,9 @@ impl SettingsView {
                                             .small()
                                             .icon(IconName::RefreshCw)
                                             .label(if self.update_busy {
-                                                "Verificando..."
+                                                tr(lang, "Verificando...", "Checking...")
                                             } else {
-                                                "Verificar agora"
+                                                tr(lang, "Verificar agora", "Check now")
                                             })
                                             .disabled(self.update_busy)
                                             .on_click(cx.listener(|this, _ev, _window, cx| {
@@ -1653,7 +2677,10 @@ impl SettingsView {
                                             })),
                                     )
                                     .when_some(update_info.clone(), |el, info| {
-                                        let label = format!("Instalar v{}", info.version);
+                                        let label = match lang {
+                                            Lang::Pt => format!("Instalar v{}", info.version),
+                                            Lang::En => format!("Install v{}", info.version),
+                                        };
                                         el.child(
                                             Button::new("install-update-btn")
                                                 .primary()
@@ -1698,8 +2725,16 @@ impl SettingsView {
                             .border_color(rgb(COLOR_RULE_2))
                             .child(ruled_toggle_row(
                                 "toggle-auto-update",
-                                "Atualização automática via GitHub Releases",
-                                "Baixa e instala novas versões em segundo plano quando disponíveis.",
+                                tr(
+                                    lang,
+                                    "Atualização automática via GitHub Releases",
+                                    "Automatic updates via GitHub Releases",
+                                ),
+                                tr(
+                                    lang,
+                                    "Baixa e instala novas versões em segundo plano quando disponíveis.",
+                                    "Downloads and installs new releases automatically in the background.",
+                                ),
                                 self.config.auto_update,
                                 false,
                                 cx.listener(|this, checked: &bool, _window, cx| {
@@ -1723,14 +2758,18 @@ impl SettingsView {
                             .items_center()
                             .justify_between()
                             .child(section_head(
-                                "Instalação e arquivos",
-                                "Caminhos locais usados por esta instância.",
+                                tr(lang, "Instalação e arquivos", "Installation & files"),
+                                tr(
+                                    lang,
+                                    "Caminhos locais usados por esta instância.",
+                                    "Local paths used by this installation.",
+                                ),
                             ))
                             .child(
                                 Button::new("open-config-folder")
                                     .small()
                                     .icon(IconName::FolderOpen)
-                                    .label("Abrir pasta")
+                                    .label(tr(lang, "Abrir pasta", "Open folder"))
                                     .on_click(|_ev, _window, _cx| {
                                         open_config_folder();
                                     }),
@@ -1742,10 +2781,18 @@ impl SettingsView {
                             .mt_2p5()
                             .border_t_1()
                             .border_color(rgb(COLOR_RULE_2))
-                            .child(info_row("Executável", exe_path, mono.clone()))
-                            .child(info_row("Configuração", cfg_path, mono.clone()))
                             .child(info_row(
-                                "Repositório",
+                                tr(lang, "Executável", "Executable"),
+                                exe_path,
+                                mono.clone(),
+                            ))
+                            .child(info_row(
+                                tr(lang, "Configuração", "Configuration"),
+                                cfg_path,
+                                mono.clone(),
+                            ))
+                            .child(info_row(
+                                tr(lang, "Repositório", "Repository"),
                                 format!("https://github.com/{GITHUB_REPO}"),
                                 mono,
                             )),
@@ -1775,6 +2822,9 @@ impl Render for SettingsView {
                             SettingsTab::GamesAndApps => {
                                 self.render_games_tab(cx).into_any_element()
                             }
+                            SettingsTab::Battery => {
+                                self.render_battery_tab(cx).into_any_element()
+                            }
                             SettingsTab::Updates => {
                                 self.render_updates_tab(cx).into_any_element()
                             }
@@ -1783,6 +2833,52 @@ impl Render for SettingsView {
             )
             .child(self.render_footer(cx))
     }
+}
+
+fn pretty_os_name(os: &str) -> &'static str {
+    match os {
+        "linux" => "Linux",
+        "windows" => "Windows",
+        _ => "Outro",
+    }
+}
+
+fn metric_cell(
+    label: &'static str,
+    value: String,
+    subtitle: String,
+    value_color: u32,
+    right_border: bool,
+    mono: SharedString,
+) -> gpui::Div {
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .p_3p5()
+        .gap_1()
+        .when(right_border, |el| el.border_r_1().border_color(rgb(COLOR_RULE)))
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(COLOR_MUTED))
+                .child(label),
+        )
+        .child(
+            div()
+                .font_family(mono)
+                .text_xl()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(value_color))
+                .truncate()
+                .child(value),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(COLOR_MUTED_2))
+                .truncate()
+                .child(subtitle),
+        )
 }
 
 fn section_head(title: impl Into<SharedString>, subtitle: impl Into<SharedString>) -> gpui::Div {
@@ -1983,7 +3079,8 @@ fn apply_rim_night_theme(cx: &mut App) {
     theme.colors.ring = rgb(COLOR_ACCENT).into();
 }
 
-pub fn run_settings_gui(config: AppConfig) -> Result<(), String> {
+pub fn run_settings_gui(config: AppConfig, initial_tab: Option<&str>) -> Result<(), String> {
+    let start_tab = SettingsTab::from_arg(initial_tab);
     let app = gpui_platform::application().with_assets(Assets);
 
     app.run(move |cx| {
@@ -1998,12 +3095,17 @@ pub fn run_settings_gui(config: AppConfig) -> Result<(), String> {
         })
         .detach();
 
-        let bounds = WindowBounds::centered(None, size(px(800.), px(640.)), cx);
+        let window_title = tr(
+            config.lang(),
+            "ATK Status — Configurações",
+            "ATK Status — Settings",
+        );
+        let bounds = WindowBounds::centered(None, size(px(820.), px(660.)), cx);
         let options = WindowOptions {
             window_bounds: Some(bounds),
             window_min_size: Some(size(px(680.), px(500.))),
             titlebar: Some(TitlebarOptions {
-                title: Some("ATK Status — Configurações".into()),
+                title: Some(window_title.into()),
                 appears_transparent: false,
                 traffic_light_position: None,
             }),
@@ -2014,8 +3116,8 @@ pub fn run_settings_gui(config: AppConfig) -> Result<(), String> {
             ..Default::default()
         };
 
-        let open_task = cx.open_window(options, |window, cx| {
-            let view = cx.new(|cx| SettingsView::new(config, window, cx));
+        let open_task = cx.open_window(options, move |window, cx| {
+            let view = cx.new(|cx| SettingsView::new(config, start_tab, window, cx));
             cx.new(|cx| Root::new(view, window, cx))
         });
 

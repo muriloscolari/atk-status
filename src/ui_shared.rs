@@ -1,4 +1,5 @@
 use crate::config::{AppConfig, ColorRgb};
+use crate::i18n::{tr, Lang};
 #[cfg(target_os = "windows")]
 use crate::icon::{render_tray_ico, render_tray_rgba};
 #[cfg(target_os = "linux")]
@@ -91,70 +92,88 @@ pub fn battery_breeze_icon(battery: Option<BatteryInfo>, connected: bool) -> &'s
 }
 
 pub fn format_tooltip(config: &AppConfig, state: &MouseState) -> (String, String) {
+    let lang = config.lang();
     if !state.connected {
         return (
             "ATK A9 Ultra Max 2.0".into(),
-            "Mouse / Dongle desconectado".into(),
+            tr(lang, "Mouse / Dongle desconectado", "Mouse / Dongle disconnected").into(),
         );
     }
 
     let profile_text = match state.profile {
         Some(idx) => config.profile_name(idx),
-        None => "Sincronizando perfil...".into(),
+        None => tr(lang, "Sincronizando perfil...", "Syncing profile...").into(),
     };
 
     let battery_text = match state.battery {
-        Some(b) if b.charging => {
-            format!("Bateria: {}% • Carregando ({} mV)", b.level, b.voltage_mv)
-        }
-        Some(b) => format!("Bateria: {}% ({} mV)", b.level, b.voltage_mv),
-        None => "Bateria: aguardando leitura".into(),
+        Some(b) if b.charging => match lang {
+            Lang::Pt => format!("Bateria: {}% • Carregando ({} mV)", b.level, b.voltage_mv),
+            Lang::En => format!("Battery: {}% • Charging ({} mV)", b.level, b.voltage_mv),
+        },
+        Some(b) => match lang {
+            Lang::Pt => format!("Bateria: {}% ({} mV)", b.level, b.voltage_mv),
+            Lang::En => format!("Battery: {}% ({} mV)", b.level, b.voltage_mv),
+        },
+        None => tr(lang, "Bateria: aguardando leitura", "Battery: waiting for reading").into(),
     };
 
     let mode_text = if state.online {
         state
             .connection_mode
-            .map(|m| m.label())
-            .unwrap_or("Conectado")
+            .map(|m| m.label_for(lang))
+            .unwrap_or_else(|| tr(lang, "Conectado", "Connected"))
     } else {
-        "Em repouso (Sleep)"
+        tr(lang, "Em repouso (Sleep)", "Sleeping")
     };
 
     let title = format!("ATK A9 Ultra Max 2.0 — {profile_text}");
     let auto_line = match &state.active_auto_app {
-        Some(app) => format!("\nModo auto: {app}"),
+        Some(app) => format!("\n{}: {app}", tr(lang, "Modo auto", "Auto mode")),
         None => String::new(),
     };
-    let desc = format!("{battery_text}\nConexão: {mode_text}{auto_line}");
+    let conn_label = tr(lang, "Conexão", "Connection");
+    let desc = format!("{battery_text}\n{conn_label}: {mode_text}{auto_line}");
     (title, desc)
 }
 
-pub fn format_device_header(state: &MouseState) -> String {
+pub fn format_device_header(state: &MouseState, lang: Lang) -> String {
     if !state.connected {
-        return "ATK A9 Ultra Max 2.0 • Desconectado".into();
+        return format!(
+            "ATK A9 Ultra Max 2.0 • {}",
+            tr(lang, "Desconectado", "Disconnected")
+        );
     }
     let mode = if state.online {
         state
             .connection_mode
-            .map(|m| m.label())
-            .unwrap_or("Conectado")
+            .map(|m| m.label_for(lang))
+            .unwrap_or_else(|| tr(lang, "Conectado", "Connected"))
     } else {
-        "Em repouso (Sleep)"
+        tr(lang, "Em repouso (Sleep)", "Sleeping")
     };
     format!("ATK A9 Ultra Max 2.0 • {mode}")
 }
 
-pub fn format_battery_row(state: &MouseState) -> String {
+pub fn format_battery_row(state: &MouseState, lang: Lang) -> String {
     if !state.connected {
-        return "Bateria: indisponível".into();
+        return tr(lang, "Bateria: indisponível", "Battery: unavailable").into();
     }
     match state.battery {
-        Some(b) if b.charging => {
-            format!("Bateria: {}% — Carregando ({} mV)", b.level, b.voltage_mv)
-        }
-        Some(b) => format!("Bateria: {}% ({} mV)", b.level, b.voltage_mv),
-        None if !state.online => "Bateria: mova o mouse para acordar".into(),
-        None => "Bateria: lendo...".into(),
+        Some(b) if b.charging => match lang {
+            Lang::Pt => format!("Bateria: {}% — Carregando ({} mV)", b.level, b.voltage_mv),
+            Lang::En => format!("Battery: {}% — Charging ({} mV)", b.level, b.voltage_mv),
+        },
+        Some(b) => match lang {
+            Lang::Pt => format!("Bateria: {}% ({} mV)", b.level, b.voltage_mv),
+            Lang::En => format!("Battery: {}% ({} mV)", b.level, b.voltage_mv),
+        },
+        None if !state.online => tr(
+            lang,
+            "Bateria: mova o mouse para acordar",
+            "Battery: move mouse to wake",
+        )
+        .into(),
+        None => tr(lang, "Bateria: lendo...", "Battery: reading...").into(),
     }
 }
 

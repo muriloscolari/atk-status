@@ -1,4 +1,6 @@
+use crate::battery::BatteryRecorder;
 use crate::config::AppConfig;
+use crate::i18n::Lang;
 use crate::detector::{evaluate_rules, list_running_processes, ActiveAutoMatch};
 use crate::protocol::{AtkDevice, MouseState, PendingEvents};
 use crate::updater::{check_for_update, download_and_install};
@@ -40,7 +42,7 @@ where
     tx
 }
 
-fn spawn_update_check_thread<F>(auto_install: bool, on_event: std::sync::Arc<F>)
+fn spawn_update_check_thread<F>(auto_install: bool, lang: Lang, on_event: std::sync::Arc<F>)
 where
     F: Fn(WorkerEvent) + Send + Sync + 'static,
 {
@@ -49,46 +51,56 @@ where
         .spawn(move || match check_for_update() {
             Ok(Some(info)) => {
                 if auto_install {
-                    on_event(WorkerEvent::UpdateStatus(format!(
-                        "Baixando atualização v{}...",
-                        info.version
-                    )));
+                    on_event(WorkerEvent::UpdateStatus(match lang {
+                        Lang::Pt => format!("Baixando atualização v{}...", info.version),
+                        Lang::En => format!("Downloading update v{}...", info.version),
+                    }));
                     match download_and_install(&info) {
                         Ok(true) => {
-                            on_event(WorkerEvent::UpdateStatus(format!(
-                                "Atualização v{} instalada! Reiniciando...",
-                                info.version
-                            )));
+                            on_event(WorkerEvent::UpdateStatus(match lang {
+                                Lang::Pt => format!(
+                                    "Atualização v{} instalada! Reiniciando...",
+                                    info.version
+                                ),
+                                Lang::En => {
+                                    format!("Update v{} installed! Restarting...", info.version)
+                                }
+                            }));
                             on_event(WorkerEvent::ExitForUpdate);
                         }
                         Ok(false) => {}
                         Err(e) => {
-                            eprintln!("[atk-status] Auto-update falhou: {e}");
-                            on_event(WorkerEvent::UpdateStatus(format!(
-                                "Falha ao atualizar para v{}: {e}",
-                                info.version
-                            )));
+                            eprintln!("[atk-status] Auto-update failed: {e}");
+                            on_event(WorkerEvent::UpdateStatus(match lang {
+                                Lang::Pt => format!("Falha ao atualizar para v{}: {e}", info.version),
+                                Lang::En => format!("Failed to update to v{}: {e}", info.version),
+                            }));
                         }
                     }
                 } else {
-                    on_event(WorkerEvent::UpdateStatus(format!(
-                        "Nova versão v{} disponível no GitHub.",
-                        info.version
-                    )));
+                    on_event(WorkerEvent::UpdateStatus(match lang {
+                        Lang::Pt => format!("Nova versão v{} disponível no GitHub.", info.version),
+                        Lang::En => format!("New version v{} available on GitHub.", info.version),
+                    }));
                 }
             }
             Ok(None) => {
                 if !auto_install {
                     on_event(WorkerEvent::UpdateStatus(
-                        "Você já está na versão mais recente.".into(),
+                        match lang {
+                            Lang::Pt => "Você já está na versão mais recente.",
+                            Lang::En => "You are already on the latest version.",
+                        }
+                        .into(),
                     ));
                 }
             }
             Err(e) => {
                 if !auto_install {
-                    on_event(WorkerEvent::UpdateStatus(format!(
-                        "Erro ao verificar atualizações: {e}"
-                    )));
+                    on_event(WorkerEvent::UpdateStatus(match lang {
+                        Lang::Pt => format!("Erro ao verificar atualizações: {e}"),
+                        Lang::En => format!("Error checking for updates: {e}"),
+                    }));
                 }
             }
         });
@@ -141,6 +153,7 @@ where
 
     let mut active_auto_match: Option<ActiveAutoMatch> = None;
     let mut pending_auto_target: Option<u8> = None;
+    let mut battery_recorder = BatteryRecorder::default();
 
     loop {
         // 1. Process UI commands
@@ -159,7 +172,7 @@ where
                     force_proc_scan = true;
                 }
                 WorkerCommand::CheckUpdateNow => {
-                    spawn_update_check_thread(true, std::sync::Arc::clone(&on_event));
+                    spawn_update_check_thread(true, config.lang(), std::sync::Arc::clone(&on_event));
                 }
                 WorkerCommand::SetProfile(profile_idx) => {
                     pending_auto_target = None;
@@ -194,7 +207,7 @@ where
             if due_initial || due_periodic {
                 initial_update_checked = true;
                 last_update_check = Instant::now();
-                spawn_update_check_thread(true, std::sync::Arc::clone(&on_event));
+                spawn_update_check_thread(true, config.lang(), std::sync::Arc::clone(&on_event));
             }
         }
 
@@ -341,5 +354,7 @@ where
             last_published = state.clone();
             on_event(WorkerEvent::MouseUpdated(state.clone()));
         }
+
+        battery_recorder.maybe_record(&config, &state);
     }
 }

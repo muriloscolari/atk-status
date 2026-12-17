@@ -1,3 +1,4 @@
+use crate::i18n::{Lang, LanguagePreference};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -112,6 +113,12 @@ pub struct AppConfig {
     pub app_rules: Vec<AppRule>,
     pub ignored_processes: Vec<String>,
     pub custom_pids: Vec<u16>,
+    /// Optional custom path (file or directory) for shared Linux/Windows `battery_history.jsonl`.
+    #[serde(default)]
+    pub battery_sync_path: Option<String>,
+    /// UI language preference (`auto`, `pt`, `en`).
+    #[serde(default)]
+    pub language: LanguagePreference,
     pub profiles: Vec<ProfileConfig>,
 }
 
@@ -131,6 +138,8 @@ impl Default for AppConfig {
             app_rules: Vec::new(),
             ignored_processes: Vec::new(),
             custom_pids: Vec::new(),
+            battery_sync_path: None,
+            language: LanguagePreference::Auto,
             profiles: vec![
                 ProfileConfig {
                     name: "Perfil 1".into(),
@@ -239,6 +248,10 @@ impl AppConfig {
         if !trimmed.is_empty() {
             self.profiles[profile_idx as usize].name = trimmed.to_string();
         }
+    }
+
+    pub fn lang(&self) -> Lang {
+        self.language.resolve()
     }
 
     pub fn profile_count(&self) -> usize {
