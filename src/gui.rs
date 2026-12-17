@@ -3,67 +3,491 @@ use crate::detector::{
     evaluate_rules, is_noisy_system_process, list_running_processes, process_matches_rule,
     RunningProcess,
 };
-use crate::icon::render_tray_rgba;
 use crate::platform::{is_autostart_enabled, set_autostart};
 use crate::ui_shared::open_config_folder;
 use crate::updater::{
     check_for_update, download_and_install, UpdateInfo, CURRENT_VERSION, GITHUB_REPO,
 };
-use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Vec2};
-use std::sync::mpsc::{self, Receiver};
+
+use gpui::{
+    div, prelude::FluentBuilder as _, px, rgb, size, AnyElement, App, AppContext as _, Context,
+    Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render, Rgba,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TitlebarOptions,
+    Window, WindowBounds, WindowDecorations, WindowOptions,
+};
+use gpui_component::{
+    button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
+    color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
+    h_flex,
+    input::{Input, InputEvent, InputState},
+    scroll::ScrollableElement as _,
+    select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
+    switch::Switch,
+    tab::{Tab, TabBar},
+    theme::{Theme, ThemeMode},
+    v_flex, Disableable as _, Icon, IconName, IndexPath, Root, Sizable as _,
+};
+use gpui_kit_assets::Assets;
 use std::time::{Duration, Instant};
 
+// Deep Slate-Obsidian ATK Palette
+const BG_APP: u32 = 0x0B0F17;
+const BG_BAR: u32 = 0x0F1522;
+const BG_CARD: u32 = 0x141C2B;
+const BG_WELL: u32 = 0x0D1320;
+const BG_ROW_HOVER: u32 = 0x1A2438;
+const BORDER_SUBTLE: u32 = 0x1F2A3E;
+const BORDER_CARD: u32 = 0x26344E;
+const TEXT_PRIMARY: u32 = 0xF8FAFC;
+const TEXT_SECONDARY: u32 = 0xCBD5E1;
+const TEXT_MUTED: u32 = 0x94A3B8;
+const TEXT_DIM: u32 = 0x64748B;
+const ACCENT_BLUE: u32 = 0x3B82F6;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Tab {
+enum SettingsTab {
     Profiles,
     GamesAndApps,
     Updates,
 }
 
-enum UpdateMsg {
-    Checked(Result<Option<UpdateInfo>, String>),
-    Installed(Result<bool, String>),
+impl SettingsTab {
+    fn index(self) -> usize {
+        match self {
+            Self::Profiles => 0,
+            Self::GamesAndApps => 1,
+            Self::Updates => 2,
+        }
+    }
+
+    fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::GamesAndApps,
+            2 => Self::Updates,
+            _ => Self::Profiles,
+        }
+    }
 }
 
-struct SettingsApp {
-    config: AppConfig,
-    tab: Tab,
-    autostart: bool,
-    status_toast: Option<(String, Instant)>,
+#[derive(Clone, Debug, PartialEq)]
+struct ProfileChoice {
+    value: u8,
+    label: SharedString,
+    color: Hsla,
+}
 
-    // Games & Apps tab state
+impl SelectItem for ProfileChoice {
+    type Value = u8;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn display_title(&self) -> Option<AnyElement> {
+        Some(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .child(color_dot(self.color, 9.0))
+                .child(div().text_sm().text_color(rgb(TEXT_PRIMARY)).child(self.label.clone()))
+                .into_any_element(),
+        )
+    }
+
+    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        h_flex()
+            .items_center()
+            .gap_2()
+            .child(color_dot(self.color, 9.0))
+            .child(div().text_sm().child(self.label.clone()))
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.value
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct RuleProfileChoice {
+    value: Option<u8>,
+    label: SharedString,
+    color: Hsla,
+}
+
+impl SelectItem for RuleProfileChoice {
+    type Value = Option<u8>;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn display_title(&self) -> Option<AnyElement> {
+        Some(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .child(color_dot(self.color, 9.0))
+                .child(div().text_sm().text_color(rgb(TEXT_PRIMARY)).child(self.label.clone()))
+                .into_any_element(),
+        )
+    }
+
+    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        h_flex()
+            .items_center()
+            .gap_2()
+            .child(color_dot(self.color, 9.0))
+            .child(div().text_sm().child(self.label.clone()))
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.value
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateStatusKind {
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Error,
+}
+
+struct SettingsView {
+    config: AppConfig,
+    tab: SettingsTab,
+    autostart: bool,
+    status_toast: Option<(SharedString, Instant)>,
+
+    // Profile tab entities
+    desktop_select: Entity<SelectState<SearchableVec<ProfileChoice>>>,
+    game_select: Entity<SelectState<SearchableVec<ProfileChoice>>>,
+    profile_name_inputs: Vec<Entity<InputState>>,
+    profile_color_pickers: Vec<Entity<ColorPickerState>>,
+    featured_colors: Vec<Hsla>,
+
+    // Games & Apps tab entities
     running_procs: Vec<RunningProcess>,
-    last_proc_scan: Instant,
-    proc_filter: String,
     show_system_procs: bool,
-    manual_proc_input: String,
+    proc_filter_input: Entity<InputState>,
+    manual_proc_input: Entity<InputState>,
     manual_rule_profile: Option<u8>,
+    manual_rule_select: Entity<SelectState<SearchableVec<RuleProfileChoice>>>,
+    rule_selects: Vec<Entity<SelectState<SearchableVec<RuleProfileChoice>>>>,
+    rule_select_subs: Vec<Subscription>,
 
     // Updates tab state
     update_busy: bool,
+    update_status: UpdateStatusKind,
     update_info: Option<UpdateInfo>,
-    update_message: String,
-    update_rx: Option<Receiver<UpdateMsg>>,
+    update_message: SharedString,
+
+    _subscriptions: Vec<Subscription>,
 }
 
-impl SettingsApp {
-    fn new(config: AppConfig) -> Self {
-        let running_procs = list_running_processes();
-        Self {
+impl SettingsView {
+    fn new(config: AppConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut subscriptions = Vec::new();
+        let profile_choices = Self::build_profile_choices(&config);
+        let rule_choices = Self::build_rule_choices(&config);
+
+        let desktop_idx = Some(IndexPath::default().row(config.desktop_profile as usize));
+        let desktop_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(profile_choices.clone()), desktop_idx, window, cx)
+        });
+        subscriptions.push(cx.subscribe_in(
+            &desktop_select,
+            window,
+            |this, _, event: &SelectEvent<SearchableVec<ProfileChoice>>, window, cx| {
+                if let SelectEvent::Confirm(Some(idx)) = event {
+                    if this.config.desktop_profile != *idx {
+                        this.config.desktop_profile = *idx;
+                        this.save_config();
+                        this.refresh_profile_selects(window, cx);
+                        cx.notify();
+                    }
+                }
+            },
+        ));
+
+        let game_idx = Some(IndexPath::default().row(config.game_profile as usize));
+        let game_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(profile_choices.clone()), game_idx, window, cx)
+        });
+        subscriptions.push(cx.subscribe_in(
+            &game_select,
+            window,
+            |this, _, event: &SelectEvent<SearchableVec<ProfileChoice>>, window, cx| {
+                if let SelectEvent::Confirm(Some(idx)) = event {
+                    if this.config.game_profile != *idx {
+                        this.config.game_profile = *idx;
+                        this.save_config();
+                        this.refresh_profile_selects(window, cx);
+                        cx.notify();
+                    }
+                }
+            },
+        ));
+
+        let featured_colors: Vec<Hsla> = PRESET_COLORS
+            .iter()
+            .filter_map(|&(_, hex)| ColorRgb::from_hex(hex).map(color_rgb_to_hsla))
+            .collect();
+
+        let count = config.profile_count();
+        let mut profile_name_inputs = Vec::with_capacity(count);
+        let mut profile_color_pickers = Vec::with_capacity(count);
+
+        for i in 0..count {
+            let idx = i as u8;
+            let initial_name = config.profile_name(idx);
+            let input_state = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(format!("Perfil {}", idx + 1))
+                    .default_value(initial_name)
+            });
+            subscriptions.push(cx.subscribe_in(
+                &input_state,
+                window,
+                move |this, state, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::Change | InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                        let new_name = state.read(cx).value().to_string();
+                        if this.config.profile_name(idx) != new_name {
+                            this.config.set_profile_name(idx, new_name);
+                            this.save_config();
+                            this.refresh_profile_selects(window, cx);
+                            cx.notify();
+                        }
+                    }
+                },
+            ));
+            profile_name_inputs.push(input_state);
+
+            let initial_color = color_rgb_to_hsla(config.profile_color(idx));
+            let picker_state = cx.new(|cx| ColorPickerState::new(window, cx).default_value(initial_color));
+            subscriptions.push(cx.subscribe_in(
+                &picker_state,
+                window,
+                move |this, _, event: &ColorPickerEvent, window, cx| {
+                    if let ColorPickerEvent::Change(Some(hsla)) = event {
+                        let hex = hsla_to_color_rgb(*hsla).to_hex();
+                        if this.config.profile_color(idx).to_hex() != hex {
+                            this.config.set_profile_color(idx, &hex);
+                            this.save_config();
+                            this.refresh_profile_selects(window, cx);
+                            cx.notify();
+                        }
+                    }
+                },
+            ));
+            profile_color_pickers.push(picker_state);
+        }
+
+        let proc_filter_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Filtrar por nome ou caminho...")
+        });
+        subscriptions.push(cx.subscribe_in(
+            &proc_filter_input,
+            window,
+            |_this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        ));
+
+        let manual_proc_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("ex: cs2.exe, valorant, blender...")
+        });
+        subscriptions.push(cx.subscribe_in(
+            &manual_proc_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => {
+                    this.add_manual_rule(window, cx);
+                }
+                _ => {}
+            },
+        ));
+
+        let manual_rule_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(rule_choices.clone()),
+                Some(IndexPath::default().row(0)),
+                window,
+                cx,
+            )
+        });
+        subscriptions.push(cx.subscribe_in(
+            &manual_rule_select,
+            window,
+            |this, _, event: &SelectEvent<SearchableVec<RuleProfileChoice>>, _window, cx| {
+                if let SelectEvent::Confirm(Some(val)) = event {
+                    this.manual_rule_profile = *val;
+                    cx.notify();
+                }
+            },
+        ));
+
+        let mut view = Self {
             config,
-            tab: Tab::Profiles,
+            tab: SettingsTab::Profiles,
             autostart: is_autostart_enabled(),
             status_toast: None,
-            running_procs,
-            last_proc_scan: Instant::now(),
-            proc_filter: String::new(),
+            desktop_select,
+            game_select,
+            profile_name_inputs,
+            profile_color_pickers,
+            featured_colors,
+            running_procs: list_running_processes(),
             show_system_procs: false,
-            manual_proc_input: String::new(),
+            proc_filter_input,
+            manual_proc_input,
             manual_rule_profile: None,
+            manual_rule_select,
+            rule_selects: Vec::new(),
+            rule_select_subs: Vec::new(),
             update_busy: false,
+            update_status: UpdateStatusKind::Idle,
             update_info: None,
             update_message: "Clique para verificar atualizações no GitHub.".into(),
-            update_rx: None,
+            _subscriptions: subscriptions,
+        };
+
+        view.rebuild_rule_selects(window, cx);
+
+        // Background gentle refresh of running processes every 4s while on Games & Apps tab
+        cx.spawn(async move |weak, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(4)).await;
+            let should_scan = weak
+                .read_with(cx, |this, _| this.tab == SettingsTab::GamesAndApps)
+                .unwrap_or(false);
+            if should_scan {
+                let procs = cx
+                    .background_executor()
+                    .spawn(async move { list_running_processes() })
+                    .await;
+                let updated = weak.update(cx, |this, cx| {
+                    this.running_procs = procs;
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
+            } else if weak.upgrade().is_none() {
+                break;
+            }
+        })
+        .detach();
+
+        view
+    }
+
+    fn build_profile_choices(config: &AppConfig) -> Vec<ProfileChoice> {
+        (0..config.profile_count())
+            .map(|i| {
+                let idx = i as u8;
+                ProfileChoice {
+                    value: idx,
+                    label: format!("{} (Perfil {})", config.profile_name(idx), idx + 1).into(),
+                    color: color_rgb_to_hsla(config.profile_color(idx)),
+                }
+            })
+            .collect()
+    }
+
+    fn build_rule_choices(config: &AppConfig) -> Vec<RuleProfileChoice> {
+        let mut items = Vec::with_capacity(config.profile_count() + 1);
+        items.push(RuleProfileChoice {
+            value: None,
+            label: format!(
+                "Perfil Games ({})",
+                config.profile_name(config.game_profile)
+            )
+            .into(),
+            color: color_rgb_to_hsla(config.profile_color(config.game_profile)),
+        });
+        for i in 0..config.profile_count() {
+            let idx = i as u8;
+            items.push(RuleProfileChoice {
+                value: Some(idx),
+                label: format!("{} (#{})", config.profile_name(idx), idx + 1).into(),
+                color: color_rgb_to_hsla(config.profile_color(idx)),
+            });
+        }
+        items
+    }
+
+    fn rule_choice_row(val: Option<u8>) -> IndexPath {
+        match val {
+            None => IndexPath::default().row(0),
+            Some(idx) => IndexPath::default().row(idx as usize + 1),
+        }
+    }
+
+    fn refresh_profile_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let choices = Self::build_profile_choices(&self.config);
+        let rule_choices = Self::build_rule_choices(&self.config);
+
+        let desktop_idx = Some(IndexPath::default().row(self.config.desktop_profile as usize));
+        self.desktop_select.update(cx, |state, cx| {
+            state.set_items(SearchableVec::new(choices.clone()), window, cx);
+            state.set_selected_index(desktop_idx, window, cx);
+        });
+
+        let game_idx = Some(IndexPath::default().row(self.config.game_profile as usize));
+        self.game_select.update(cx, |state, cx| {
+            state.set_items(SearchableVec::new(choices), window, cx);
+            state.set_selected_index(game_idx, window, cx);
+        });
+
+        let manual_row = Some(Self::rule_choice_row(self.manual_rule_profile));
+        self.manual_rule_select.update(cx, |state, cx| {
+            state.set_items(SearchableVec::new(rule_choices.clone()), window, cx);
+            state.set_selected_index(manual_row, window, cx);
+        });
+
+        for (i, select) in self.rule_selects.iter().enumerate() {
+            if let Some(rule) = self.config.app_rules.get(i) {
+                let row = Some(Self::rule_choice_row(rule.profile));
+                select.update(cx, |state, cx| {
+                    state.set_items(SearchableVec::new(rule_choices.clone()), window, cx);
+                    state.set_selected_index(row, window, cx);
+                });
+            }
+        }
+    }
+
+    fn rebuild_rule_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.rule_selects.clear();
+        self.rule_select_subs.clear();
+        let rule_choices = Self::build_rule_choices(&self.config);
+
+        for (idx, rule) in self.config.app_rules.iter().enumerate() {
+            let row = Some(Self::rule_choice_row(rule.profile));
+            let sel = cx.new(|cx| {
+                SelectState::new(SearchableVec::new(rule_choices.clone()), row, window, cx)
+            });
+            let sub = cx.subscribe_in(
+                &sel,
+                window,
+                move |this, _, event: &SelectEvent<SearchableVec<RuleProfileChoice>>, _window, cx| {
+                    if let SelectEvent::Confirm(Some(val)) = event {
+                        if let Some(r) = this.config.app_rules.get_mut(idx) {
+                            if r.profile != *val {
+                                r.profile = *val;
+                                this.save_config();
+                                cx.notify();
+                            }
+                        }
+                    }
+                },
+            );
+            self.rule_selects.push(sel);
+            self.rule_select_subs.push(sub);
         }
     }
 
@@ -71,1003 +495,1379 @@ impl SettingsApp {
         if let Err(e) = self.config.save() {
             self.set_toast(format!("Erro ao salvar: {e}"));
         } else {
-            self.set_toast("Configurações salvas".into());
+            self.set_toast("Configurações salvas e aplicadas ao ícone da bandeja.");
         }
     }
 
-    fn set_toast(&mut self, msg: String) {
-        self.status_toast = Some((msg, Instant::now()));
-    }
-
-    fn refresh_processes(&mut self) {
-        self.running_procs = list_running_processes();
-        self.last_proc_scan = Instant::now();
-    }
-
-    fn start_update_check(&mut self) {
-        if self.update_busy {
-            return;
-        }
-        self.update_busy = true;
-        self.update_message = "Consultando GitHub Releases...".into();
-        let (tx, rx) = mpsc::channel();
-        self.update_rx = Some(rx);
-        std::thread::spawn(move || {
-            let res = check_for_update();
-            let _ = tx.send(UpdateMsg::Checked(res));
-        });
-    }
-
-    fn start_update_install(&mut self, info: UpdateInfo) {
-        if self.update_busy {
-            return;
-        }
-        self.update_busy = true;
-        self.update_message = format!("Baixando e instalando v{}...", info.version);
-        let (tx, rx) = mpsc::channel();
-        self.update_rx = Some(rx);
-        std::thread::spawn(move || {
-            let res = download_and_install(&info);
-            let _ = tx.send(UpdateMsg::Installed(res));
-        });
-    }
-
-    fn poll_update_channel(&mut self, ctx: &egui::Context) {
-        let mut finished = false;
-        let mut should_exit = false;
-        if let Some(ref rx) = self.update_rx {
-            if let Ok(msg) = rx.try_recv() {
-                finished = true;
-                self.update_busy = false;
-                match msg {
-                    UpdateMsg::Checked(Ok(Some(info))) => {
-                        self.update_message = format!("Nova versão disponível: v{}!", info.version);
-                        self.update_info = Some(info);
-                    }
-                    UpdateMsg::Checked(Ok(None)) => {
-                        self.update_message =
-                            format!("Você já está na versão mais recente (v{CURRENT_VERSION}).");
-                        self.update_info = None;
-                    }
-                    UpdateMsg::Checked(Err(e)) => {
-                        self.update_message = format!("Erro ao verificar: {e}");
-                    }
-                    UpdateMsg::Installed(Ok(restart)) => {
-                        self.update_message =
-                            "Atualização iniciada! O aplicativo será reiniciado.".into();
-                        should_exit = restart;
-                    }
-                    UpdateMsg::Installed(Err(e)) => {
-                        self.update_message = format!("Erro ao instalar atualização: {e}");
-                    }
-                }
-            }
-        }
-        if finished {
-            self.update_rx = None;
-        }
-        if should_exit {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
+    fn set_toast(&mut self, msg: impl Into<SharedString>) {
+        self.status_toast = Some((msg.into(), Instant::now()));
     }
 
     fn profile_label(&self, idx: u8) -> String {
         format!("{} (#{})", self.config.profile_name(idx), idx + 1)
     }
 
-    fn draw_profile_selector(
-        ui: &mut egui::Ui,
-        id: &str,
-        config: &AppConfig,
-        selected: &mut u8,
-    ) -> bool {
-        let mut changed = false;
-        let current_color = to_color32(config.profile_color(*selected));
-        let current_label = format!("{} (Perfil {})", config.profile_name(*selected), *selected + 1);
-
-        ui.horizontal(|ui| {
-            draw_color_dot(ui, current_color, 10.0);
-            egui::ComboBox::from_id_salt(id)
-                .selected_text(current_label)
-                .width(195.0)
-                .show_ui(ui, |ui| {
-                    for i in 0..config.profile_count() {
-                        let idx = i as u8;
-                        let name = format!("{} (Perfil {})", config.profile_name(idx), idx + 1);
-                        if ui.selectable_value(selected, idx, name).changed() {
-                            changed = true;
-                        }
-                    }
-                });
-        });
-        changed
+    fn refresh_processes(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |weak, cx| {
+            let procs = cx
+                .background_executor()
+                .spawn(async move { list_running_processes() })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.running_procs = procs;
+                this.set_toast("Lista de processos atualizada.");
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
-    fn render_profiles_tab(&mut self, ui: &mut egui::Ui) {
-        let mut dirty = false;
-
-        // Card 1: Desktop & Games default profiles
-        card_frame().show(ui, |ui| {
-            ui.label(
-                RichText::new("Perfis Padrão da Automação")
-                    .size(14.5)
-                    .strong()
-                    .color(Color32::from_rgb(241, 245, 249)),
-            );
-            ui.label(
-                RichText::new("Escolha qual perfil é usado normalmente no Desktop e qual assume automaticamente quando um jogo abrir.")
-                    .size(12.0)
-                    .color(Color32::from_rgb(148, 163, 184)),
-            );
-            ui.add_space(10.0);
-
-            egui::Grid::new("default_profiles_grid")
-                .num_columns(2)
-                .spacing([24.0, 10.0])
-                .show(ui, |ui| {
-                    ui.label(RichText::new("Perfil para Desktop:").strong());
-                    let mut desktop = self.config.desktop_profile;
-                    if Self::draw_profile_selector(ui, "desktop_prof_cb", &self.config, &mut desktop)
-                    {
-                        self.config.desktop_profile = desktop;
-                        dirty = true;
-                    }
-                    ui.end_row();
-
-                    ui.label(RichText::new("Perfil para Games:").strong());
-                    let mut game = self.config.game_profile;
-                    if Self::draw_profile_selector(ui, "game_prof_cb", &self.config, &mut game) {
-                        self.config.game_profile = game;
-                        dirty = true;
-                    }
-                    ui.end_row();
-                });
+    fn add_manual_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let proc_name = self.manual_proc_input.read(cx).value().trim().to_string();
+        if proc_name.is_empty() {
+            return;
+        }
+        if self
+            .config
+            .app_rules
+            .iter()
+            .any(|r| process_matches_rule(&r.process_name, &proc_name))
+        {
+            self.set_toast(format!("Já existe uma regra para {proc_name}."));
+            cx.notify();
+            return;
+        }
+        self.config.app_rules.push(AppRule {
+            display_name: proc_name.clone(),
+            process_name: proc_name,
+            profile: self.manual_rule_profile,
+            enabled: true,
         });
+        self.manual_proc_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.rebuild_rule_selects(window, cx);
+        self.save_config();
+        cx.notify();
+    }
 
-        ui.add_space(10.0);
-
-        // Card 2: Profiles list (name + color)
-        card_frame().show(ui, |ui| {
-            ui.label(
-                RichText::new("Personalizar Perfis e Cores")
-                    .size(14.5)
-                    .strong()
-                    .color(Color32::from_rgb(241, 245, 249)),
-            );
-            ui.add_space(8.0);
-
-            let count = self.config.profile_count();
-            for i in 0..count {
-                let idx = i as u8;
-                let c = self.config.profile_color(idx);
-                let mut rgb = [c.r, c.g, c.b];
-                let mut name = self.config.profile_name(idx);
-
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("#{}", idx + 1))
-                            .strong()
-                            .color(Color32::from_rgb(148, 163, 184)),
-                    );
-
-                    if ui.color_edit_button_srgb(&mut rgb).changed() {
-                        let new_hex = ColorRgb::new(rgb[0], rgb[1], rgb[2]).to_hex();
-                        self.config.set_profile_color(idx, &new_hex);
-                        dirty = true;
-                    }
-
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut name)
-                            .desired_width(155.0)
-                            .hint_text(format!("Perfil {}", idx + 1)),
-                    );
-                    if resp.changed() {
-                        self.config.set_profile_name(idx, name);
-                        dirty = true;
-                    }
-
-                    // Compact preset color dots
-                    for &(_, hex) in PRESET_COLORS.iter().take(7) {
-                        if let Some(p_col) = ColorRgb::from_hex(hex) {
-                            let is_sel = p_col == c;
-                            if color_swatch_button(ui, to_color32(p_col), is_sel).clicked() {
-                                self.config.set_profile_color(idx, hex);
-                                dirty = true;
-                            }
-                        }
-                    }
-
-                    // Role pills
-                    if self.config.desktop_profile == idx {
-                        badge_pill(ui, "Desktop", Color32::from_rgb(30, 58, 138), Color32::from_rgb(147, 197, 253));
-                    }
-                    if self.config.game_profile == idx {
-                        badge_pill(ui, "Games", Color32::from_rgb(127, 29, 29), Color32::from_rgb(252, 165, 165));
-                    }
-                });
-                if i + 1 < count {
-                    ui.add_space(5.0);
-                }
-            }
+    fn add_rule_for_process(&mut self, proc_name: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .config
+            .app_rules
+            .iter()
+            .any(|r| process_matches_rule(&r.process_name, &proc_name))
+        {
+            return;
+        }
+        self.config.app_rules.push(AppRule {
+            display_name: proc_name.clone(),
+            process_name: proc_name,
+            profile: None,
+            enabled: true,
         });
+        self.rebuild_rule_selects(window, cx);
+        self.save_config();
+        cx.notify();
+    }
 
-        ui.add_space(10.0);
-
-        // Card 3: Appearance & System
-        card_frame().show(ui, |ui| {
-            ui.label(
-                RichText::new("Aparência e Sistema")
-                    .size(14.5)
-                    .strong()
-                    .color(Color32::from_rgb(241, 245, 249)),
-            );
-            ui.add_space(8.0);
-
-            ui.horizontal(|ui| {
-                ui.label("Estilo do ícone:");
-                if ui
-                    .selectable_value(
-                        &mut self.config.icon_style,
-                        IconStyle::MouseRing,
-                        "Mouse ATK + Anel",
-                    )
-                    .changed()
-                {
-                    dirty = true;
-                }
-                if ui
-                    .selectable_value(
-                        &mut self.config.icon_style,
-                        IconStyle::MinimalBadge,
-                        "Badge Minimalista",
-                    )
-                    .changed()
-                {
-                    dirty = true;
-                }
-            });
-
-            ui.add_space(6.0);
-            if ui
-                .checkbox(&mut self.config.show_battery_ring, "Exibir anel circular de bateria no ícone")
-                .changed()
-            {
-                dirty = true;
-            }
-
-            #[cfg(target_os = "linux")]
-            {
-                if ui
-                    .checkbox(&mut self.config.show_osd, "Mostrar OSD nativo do KDE ao trocar de perfil")
-                    .changed()
-                {
-                    dirty = true;
-                }
-                if ui
-                    .checkbox(&mut self.config.low_battery_notify, "Notificar quando a bateria atingir ≤ 15%")
-                    .changed()
-                {
-                    dirty = true;
-                }
-            }
-
-            if ui
-                .checkbox(&mut self.autostart, "Iniciar automaticamente com o sistema")
-                .changed()
-            {
-                if let Err(e) = set_autostart(self.autostart) {
-                    self.autostart = is_autostart_enabled();
-                    self.set_toast(format!("Autostart: {e}"));
-                } else {
-                    self.set_toast("Autostart atualizado".into());
-                }
-            }
-        });
-
-        if dirty {
+    fn remove_rule(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if idx < self.config.app_rules.len() {
+            self.config.app_rules.remove(idx);
+            self.rebuild_rule_selects(window, cx);
             self.save_config();
+            cx.notify();
         }
     }
 
-    fn render_games_tab(&mut self, ui: &mut egui::Ui) {
-        let mut dirty = false;
-
-        // Auto-refresh running processes every 4s while on this tab
-        if self.last_proc_scan.elapsed() >= Duration::from_secs(4) {
-            self.refresh_processes();
-        }
-
-        // Card 1: Master switches & live detection status
-        card_frame().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Troca Automática por Jogo / Aplicativo")
-                        .size(14.5)
-                        .strong()
-                        .color(Color32::from_rgb(241, 245, 249)),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("↻ Atualizar").clicked() {
-                        self.refresh_processes();
-                    }
-                });
-            });
-            ui.add_space(6.0);
-
-            ui.horizontal(|ui| {
-                if ui
-                    .checkbox(
-                        &mut self.config.auto_switch_enabled,
-                        "Ativar troca automática de perfil",
-                    )
-                    .changed()
-                {
-                    dirty = true;
-                }
-                ui.add_space(16.0);
-                ui.add_enabled_ui(self.config.auto_switch_enabled, |ui| {
-                    if ui
-                        .checkbox(
-                            &mut self.config.auto_detect_games,
-                            "Detectar jogos automaticamente (Steam, Epic, Riot, Wine/Proton...)",
-                        )
-                        .changed()
-                    {
-                        dirty = true;
-                    }
-                });
-            });
-
-            ui.add_space(6.0);
-            match evaluate_rules(&self.config, &self.running_procs) {
-                Some(m) => {
-                    let target_name = self.profile_label(m.target_profile);
-                    let kind = if m.is_custom_rule {
-                        "Regra personalizada"
-                    } else {
-                        "Jogo detectado"
-                    };
-                    ui.horizontal(|ui| {
-                        badge_pill(
-                            ui,
-                            "ATIVO",
-                            Color32::from_rgb(20, 83, 45),
-                            Color32::from_rgb(134, 239, 172),
-                        );
-                        ui.label(
-                            RichText::new(format!("{kind}: {}  →  {target_name}", m.display_name))
-                                .color(Color32::from_rgb(226, 232, 240)),
-                        );
-                    });
-                }
-                None => {
-                    let desktop_name = self.profile_label(self.config.desktop_profile);
-                    ui.horizontal(|ui| {
-                        badge_pill(
-                            ui,
-                            "DESKTOP",
-                            Color32::from_rgb(30, 41, 59),
-                            Color32::from_rgb(148, 163, 184),
-                        );
-                        ui.label(
-                            RichText::new(format!(
-                                "Nenhum jogo/regra aberto agora  →  {desktop_name}"
-                            ))
-                            .color(Color32::from_rgb(148, 163, 184)),
-                        );
-                    });
-                }
-            }
-        });
-
-        ui.add_space(10.0);
-
-        // Card 2: Custom Rules
-        card_frame().show(ui, |ui| {
-            ui.label(
-                RichText::new("Regras Personalizadas (Jogos ou Programas Específicos)")
-                    .size(14.0)
-                    .strong()
-                    .color(Color32::from_rgb(241, 245, 249)),
-            );
-            ui.add_space(6.0);
-
-            // Manual add row
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.manual_proc_input)
-                        .desired_width(210.0)
-                        .hint_text("ex: cs2.exe, valorant, blender..."),
-                );
-
-                let selected_text = match self.manual_rule_profile {
-                    None => format!(
-                        "Perfil para Games ({})",
-                        self.config.profile_name(self.config.game_profile)
-                    ),
-                    Some(idx) => self.profile_label(idx),
-                };
-                egui::ComboBox::from_id_salt("manual_rule_profile_cb")
-                    .selected_text(selected_text)
-                    .width(190.0)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.manual_rule_profile,
-                            None,
-                            format!(
-                                "Perfil para Games ({})",
-                                self.config.profile_name(self.config.game_profile)
-                            ),
-                        );
-                        for i in 0..self.config.profile_count() {
-                            let idx = i as u8;
-                            let label = self.profile_label(idx);
-                            ui.selectable_value(&mut self.manual_rule_profile, Some(idx), label);
-                        }
-                    });
-
-                let can_add = !self.manual_proc_input.trim().is_empty();
-                if ui
-                    .add_enabled(can_add, egui::Button::new("+ Adicionar"))
-                    .clicked()
-                {
-                    let proc_name = self.manual_proc_input.trim().to_string();
-                    if !self
-                        .config
-                        .app_rules
-                        .iter()
-                        .any(|r| process_matches_rule(&r.process_name, &proc_name))
-                    {
-                        self.config.app_rules.push(AppRule {
-                            display_name: proc_name.clone(),
-                            process_name: proc_name,
-                            profile: self.manual_rule_profile,
-                            enabled: true,
-                        });
-                        self.manual_proc_input.clear();
-                        dirty = true;
-                    }
-                }
-            });
-
-            ui.add_space(6.0);
-
-            if self.config.app_rules.is_empty() {
-                ui.label(
-                    RichText::new("Nenhuma regra personalizada ainda. Adicione acima ou escolha um programa aberto abaixo.")
-                        .size(12.0)
-                        .color(Color32::from_rgb(148, 163, 184)),
-                );
-            } else {
-                let mut remove_idx: Option<usize> = None;
-                let profile_count = self.config.profile_count();
-                let game_prof_name = self.config.profile_name(self.config.game_profile);
-                let prof_names: Vec<String> = (0..profile_count)
-                    .map(|i| self.profile_label(i as u8))
-                    .collect();
-
-                egui::ScrollArea::vertical()
-                    .id_salt("custom_rules_scroll")
-                    .max_height(120.0)
-                    .show(ui, |ui| {
-                        for (idx, rule) in self.config.app_rules.iter_mut().enumerate() {
-                            ui.horizontal(|ui| {
-                                if ui.checkbox(&mut rule.enabled, "").changed() {
-                                    dirty = true;
-                                }
-                                ui.label(RichText::new(&rule.process_name).strong());
-
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.small_button("✕").clicked() {
-                                            remove_idx = Some(idx);
-                                        }
-
-                                        let cur_txt = match rule.profile {
-                                            None => format!("Perfil Games ({game_prof_name})"),
-                                            Some(p) => prof_names
-                                                .get(p as usize)
-                                                .cloned()
-                                                .unwrap_or_else(|| format!("Perfil {}", p + 1)),
-                                        };
-                                        egui::ComboBox::from_id_salt(("rule_prof", idx))
-                                            .selected_text(cur_txt)
-                                            .width(175.0)
-                                            .show_ui(ui, |ui| {
-                                                if ui
-                                                    .selectable_value(
-                                                        &mut rule.profile,
-                                                        None,
-                                                        format!("Perfil Games ({game_prof_name})"),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    dirty = true;
-                                                }
-                                                for (pi, pname) in prof_names.iter().enumerate() {
-                                                    if ui
-                                                        .selectable_value(
-                                                            &mut rule.profile,
-                                                            Some(pi as u8),
-                                                            pname,
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        dirty = true;
-                                                    }
-                                                }
-                                            });
-                                    },
-                                );
-                            });
-                        }
-                    });
-
-                if let Some(rm) = remove_idx {
-                    self.config.app_rules.remove(rm);
-                    dirty = true;
-                }
-            }
-        });
-
-        ui.add_space(10.0);
-
-        // Card 3: Running programs picker
-        card_frame().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Programas Abertos Agora")
-                        .size(14.0)
-                        .strong()
-                        .color(Color32::from_rgb(241, 245, 249)),
-                );
-                ui.add_space(8.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.proc_filter)
-                        .desired_width(180.0)
-                        .hint_text("Filtrar por nome..."),
-                );
-                ui.checkbox(&mut self.show_system_procs, "Sistema");
-            });
-            ui.add_space(6.0);
-
-            let filter = self.proc_filter.trim().to_ascii_lowercase();
-            let procs_snapshot = self.running_procs.clone();
-
-            egui::ScrollArea::vertical()
-                .id_salt("running_procs_scroll")
-                .max_height(155.0)
-                .show(ui, |ui| {
-                    let mut shown = 0usize;
-                    for proc in &procs_snapshot {
-                        if !self.show_system_procs
-                            && !proc.is_auto_game
-                            && is_noisy_system_process(&proc.name)
-                        {
-                            continue;
-                        }
-                        if !filter.is_empty()
-                            && !proc.name.to_ascii_lowercase().contains(&filter)
-                            && !proc.path.to_ascii_lowercase().contains(&filter)
-                        {
-                            continue;
-                        }
-                        shown += 1;
-
-                        let already_rule = self
-                            .config
-                            .app_rules
-                            .iter()
-                            .any(|r| process_matches_rule(&r.process_name, &proc.name));
-                        let already_ignored = self
-                            .config
-                            .ignored_processes
-                            .iter()
-                            .any(|i| process_matches_rule(i, &proc.name));
-
-                        ui.horizontal(|ui| {
-                            if proc.is_auto_game && !already_ignored {
-                                badge_pill(
-                                    ui,
-                                    "JOGO",
-                                    Color32::from_rgb(20, 83, 45),
-                                    Color32::from_rgb(134, 239, 172),
-                                );
-                            }
-                            let label = ui.label(RichText::new(&proc.name).color(
-                                if already_rule {
-                                    Color32::from_rgb(147, 197, 253)
-                                } else {
-                                    Color32::from_rgb(226, 232, 240)
-                                },
-                            ));
-                            if !proc.path.is_empty() {
-                                label.on_hover_text(&proc.path);
-                            }
-
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if already_rule {
-                                        ui.label(
-                                            RichText::new("Adicionado")
-                                                .size(11.5)
-                                                .color(Color32::from_rgb(96, 165, 250)),
-                                        );
-                                    } else if ui.small_button("+ Regra").clicked() {
-                                        self.config.app_rules.push(AppRule {
-                                            process_name: proc.name.clone(),
-                                            display_name: proc.name.clone(),
-                                            profile: None,
-                                            enabled: true,
-                                        });
-                                        dirty = true;
-                                    }
-
-                                    if proc.is_auto_game && !already_ignored {
-                                        if ui.small_button("Ignorar").clicked() {
-                                            self.config.ignored_processes.push(proc.name.clone());
-                                            dirty = true;
-                                        }
-                                    } else if already_ignored {
-                                        if ui.small_button("Restaurar").clicked() {
-                                            self.config
-                                                .ignored_processes
-                                                .retain(|i| !process_matches_rule(i, &proc.name));
-                                            dirty = true;
-                                        }
-                                    }
-                                },
-                            );
-                        });
-                    }
-                    if shown == 0 {
-                        ui.label(
-                            RichText::new("Nenhum processo encontrado com este filtro.")
-                                .color(Color32::from_rgb(148, 163, 184)),
-                        );
-                    }
-                });
-        });
-
-        if dirty {
-            self.save_config();
-        }
-    }
-
-    fn render_updates_tab(&mut self, ui: &mut egui::Ui) {
-        let mut dirty = false;
-
-        card_frame().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(
-                RichText::new("Atualização Automática (GitHub Releases)")
-                    .size(14.5)
-                    .strong()
-                    .color(Color32::from_rgb(241, 245, 249)),
-            );
-            ui.add_space(8.0);
-
-            ui.horizontal(|ui| {
-                ui.label("Versão instalada:");
-                badge_pill(
-                    ui,
-                    &format!("v{CURRENT_VERSION}"),
-                    Color32::from_rgb(30, 58, 138),
-                    Color32::from_rgb(191, 219, 254),
-                );
-            });
-
-            ui.add_space(6.0);
-            if ui
-                .checkbox(
-                    &mut self.config.auto_update,
-                    "Baixar e instalar atualizações automaticamente quando disponíveis",
-                )
-                .changed()
-            {
-                dirty = true;
-            }
-
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        !self.update_busy,
-                        egui::Button::new("Verificar atualizações agora"),
-                    )
-                    .clicked()
-                {
-                    self.start_update_check();
-                }
-
-                if let Some(info) = self.update_info.clone() {
-                    if ui
-                        .add_enabled(
-                            !self.update_busy,
-                            egui::Button::new(
-                                RichText::new(format!("⬇ Instalar v{}", info.version))
-                                    .color(Color32::WHITE)
-                                    .strong(),
-                            )
-                            .fill(Color32::from_rgb(37, 99, 235)),
-                        )
-                        .clicked()
-                    {
-                        self.start_update_install(info);
-                    }
-                }
-            });
-
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new(&self.update_message)
-                    .size(12.5)
-                    .color(Color32::from_rgb(148, 163, 184)),
-            );
-
-            if let Some(ref info) = self.update_info {
-                if !info.notes.trim().is_empty() {
-                    ui.add_space(8.0);
-                    egui::Frame::new()
-                        .fill(Color32::from_rgb(12, 17, 27))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::same(10))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(info.notes.trim())
-                                    .size(12.0)
-                                    .color(Color32::from_rgb(203, 213, 225)),
-                            );
-                        });
-                }
-            }
-        });
-
-        ui.add_space(10.0);
-
-        card_frame().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(
-                RichText::new("Instalação & Arquivos")
-                    .size(14.5)
-                    .strong()
-                    .color(Color32::from_rgb(241, 245, 249)),
-            );
-            ui.add_space(8.0);
-
-            let exe_path = std::env::current_exe()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| "Desconhecido".into());
-            let cfg_path = AppConfig::config_path().display().to_string();
-
-            ui.label(
-                RichText::new(format!("Executável: {exe_path}"))
-                    .size(12.0)
-                    .color(Color32::from_rgb(148, 163, 184)),
-            );
-            ui.label(
-                RichText::new(format!("Configuração: {cfg_path}"))
-                    .size(12.0)
-                    .color(Color32::from_rgb(148, 163, 184)),
-            );
-            ui.label(
-                RichText::new(format!("Repositório: https://github.com/{GITHUB_REPO}"))
-                    .size(12.0)
-                    .color(Color32::from_rgb(148, 163, 184)),
-            );
-
-            ui.add_space(8.0);
-            if ui.button("Abrir pasta de configuração").clicked() {
-                open_config_folder();
-            }
-        });
-
-        if dirty {
-            self.save_config();
-        }
-    }
-}
-
-impl eframe::App for SettingsApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_update_channel(ctx);
-
-        // Request gentle periodic repaint only while waiting on async update check
+    fn start_update_check(&mut self, cx: &mut Context<Self>) {
         if self.update_busy {
-            ctx.request_repaint_after(Duration::from_millis(120));
+            return;
+        }
+        self.update_busy = true;
+        self.update_status = UpdateStatusKind::Checking;
+        self.update_message = "Consultando GitHub Releases...".into();
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { check_for_update() })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.update_busy = false;
+                match res {
+                    Ok(Some(info)) => {
+                        this.update_status = UpdateStatusKind::Available;
+                        this.update_message =
+                            format!("Nova versão disponível: v{}!", info.version).into();
+                        this.update_info = Some(info);
+                    }
+                    Ok(None) => {
+                        this.update_status = UpdateStatusKind::UpToDate;
+                        this.update_message =
+                            format!("Você já está na versão mais recente (v{CURRENT_VERSION}).")
+                                .into();
+                        this.update_info = None;
+                    }
+                    Err(e) => {
+                        this.update_status = UpdateStatusKind::Error;
+                        this.update_message = format!("Erro ao verificar: {e}").into();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_update_install(&mut self, info: UpdateInfo, cx: &mut Context<Self>) {
+        if self.update_busy {
+            return;
+        }
+        self.update_busy = true;
+        self.update_status = UpdateStatusKind::Checking;
+        self.update_message = format!("Baixando e instalando v{}...", info.version).into();
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { download_and_install(&info) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.update_busy = false;
+                match res {
+                    Ok(restart) => {
+                        this.update_status = UpdateStatusKind::UpToDate;
+                        this.update_message =
+                            "Atualização iniciada! O aplicativo será reiniciado.".into();
+                        cx.notify();
+                        if restart {
+                            cx.quit();
+                        }
+                    }
+                    Err(e) => {
+                        this.update_status = UpdateStatusKind::Error;
+                        this.update_message = format!("Erro ao instalar atualização: {e}").into();
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_color = color_rgb_to_hsla(self.config.profile_color(self.config.desktop_profile));
+
+        h_flex()
+            .w_full()
+            .px_5()
+            .py_3()
+            .bg(rgb(BG_BAR))
+            .border_b_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .w(px(34.))
+                            .h(px(34.))
+                            .rounded(px(9.))
+                            .bg(rgb(0x162033))
+                            .border_1()
+                            .border_color(rgb(BORDER_CARD))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(color_dot(active_color, 14.0)),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .child("ATK Status"),
+                                    )
+                                    .child(pill_badge(
+                                        format!("v{CURRENT_VERSION}"),
+                                        0x1E293B,
+                                        0x334155,
+                                        TEXT_MUTED,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_DIM))
+                                    .child("ATK A9 Ultra Max 2.0 • Perfis, Jogos e Atualizações"),
+                            ),
+                    ),
+            )
+            .child(
+                TabBar::new("settings-tabs")
+                    .segmented()
+                    .small()
+                    .selected_index(self.tab.index())
+                    .on_click(cx.listener(|this, idx: &usize, _window, cx| {
+                        let next = SettingsTab::from_index(*idx);
+                        if this.tab != next {
+                            this.tab = next;
+                            if next == SettingsTab::GamesAndApps {
+                                this.refresh_processes(cx);
+                            }
+                            cx.notify();
+                        }
+                    }))
+                    .child(Tab::new().label("Perfis & Cores").icon(IconName::Palette))
+                    .child(Tab::new().label("Jogos & Apps").icon(IconName::Cpu))
+                    .child(Tab::new().label("Atualizações").icon(IconName::RefreshCw)),
+            )
+    }
+
+    fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let toast_text: SharedString = self
+            .status_toast
+            .as_ref()
+            .filter(|(_, t)| t.elapsed() < Duration::from_secs(5))
+            .map(|(s, _)| s.clone())
+            .unwrap_or_else(|| "Alterações aplicadas automaticamente ao ícone da bandeja.".into());
+
+        h_flex()
+            .w_full()
+            .px_5()
+            .py_2p5()
+            .bg(rgb(BG_BAR))
+            .border_t_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .items_center()
+            .justify_between()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Icon::new(IconName::Info)
+                            .xsmall()
+                            .text_color(rgb(TEXT_DIM)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(TEXT_MUTED))
+                            .child(toast_text),
+                    ),
+            )
+            .child(
+                Button::new("close-settings")
+                    .small()
+                    .label("Fechar")
+                    .on_click(cx.listener(|_this, _ev, window, cx| {
+                        window.remove_window();
+                        cx.quit();
+                    })),
+            )
+    }
+
+    fn render_profiles_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let count = self.config.profile_count();
+        let mut profile_rows = Vec::with_capacity(count);
+
+        for i in 0..count {
+            let idx = i as u8;
+            let current_color = self.config.profile_color(idx);
+            let is_desktop = self.config.desktop_profile == idx;
+            let is_game = self.config.game_profile == idx;
+
+            let mut swatches = h_flex().items_center().gap_1p5();
+            for (preset_i, &(_, hex)) in PRESET_COLORS.iter().take(7).enumerate() {
+                if let Some(p_col) = ColorRgb::from_hex(hex) {
+                    let selected = p_col == current_color;
+                    let hsla = color_rgb_to_hsla(p_col);
+                    let hex_owned = hex.to_string();
+                    swatches = swatches.child(
+                        div()
+                            .id(("preset-swatch", i * 16 + preset_i))
+                            .w(px(18.))
+                            .h(px(18.))
+                            .rounded_full()
+                            .bg(hsla)
+                            .cursor_pointer()
+                            .border_2()
+                            .border_color(if selected {
+                                rgb(TEXT_PRIMARY)
+                            } else {
+                                rgb(BG_CARD)
+                            })
+                            .hover(|s| s.border_color(rgb(TEXT_SECONDARY)))
+                            .on_click(cx.listener(move |this, _ev, window, cx| {
+                                this.config.set_profile_color(idx, &hex_owned);
+                                if let Some(picker) = this.profile_color_pickers.get(idx as usize) {
+                                    picker.update(cx, |state, cx| {
+                                        state.set_value(hsla, window, cx);
+                                    });
+                                }
+                                this.save_config();
+                                this.refresh_profile_selects(window, cx);
+                                cx.notify();
+                            })),
+                    );
+                }
+            }
+
+            let row = h_flex()
+                .w_full()
+                .px_3()
+                .py_2()
+                .rounded(px(8.))
+                .bg(rgb(BG_WELL))
+                .border_1()
+                .border_color(rgb(BORDER_SUBTLE))
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .w(px(28.))
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(TEXT_MUTED))
+                        .child(format!("#{}", idx + 1)),
+                )
+                .child(
+                    ColorPicker::new(&self.profile_color_pickers[i])
+                        .small()
+                        .featured_colors(self.featured_colors.clone()),
+                )
+                .child(
+                    div()
+                        .w(px(175.))
+                        .child(Input::new(&self.profile_name_inputs[i]).small()),
+                )
+                .child(swatches)
+                .child(div().flex_1())
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .when(is_desktop, |el| {
+                            el.child(pill_badge("Desktop", 0x172554, 0x1D4ED8, 0x93C5FD))
+                        })
+                        .when(is_game, |el| {
+                            el.child(pill_badge("Games", 0x450A0A, 0x991B1B, 0xFCA5A5))
+                        }),
+                );
+
+            profile_rows.push(row);
         }
 
-        // Top navigation bar
-        egui::TopBottomPanel::top("top_bar")
-            .frame(
-                Frame::new()
-                    .fill(Color32::from_rgb(14, 19, 30))
-                    .inner_margin(Margin::symmetric(16, 12))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(30, 41, 59))),
+        let is_mouse_ring = self.config.icon_style == IconStyle::MouseRing;
+        let is_minimal = self.config.icon_style == IconStyle::MinimalBadge;
+
+        v_flex()
+            .w_full()
+            .gap_3p5()
+            // Card 1: Default automation profiles
+            .child(
+                card()
+                    .child(card_title("Perfis Padrão da Automação"))
+                    .child(card_subtitle(
+                        "Escolha qual perfil é usado no Desktop e qual assume automaticamente quando um jogo abrir.",
+                    ))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .mt_3()
+                            .gap_4()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(rgb(TEXT_SECONDARY))
+                                            .child("Perfil para Desktop"),
+                                    )
+                                    .child(Select::new(&self.desktop_select).small()),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(rgb(TEXT_SECONDARY))
+                                            .child("Perfil para Games"),
+                                    )
+                                    .child(Select::new(&self.game_select).small()),
+                            ),
+                    ),
             )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("ATK Status")
-                                    .size(18.0)
-                                    .strong()
-                                    .color(Color32::from_rgb(248, 250, 252)),
-                            );
-                            badge_pill(
-                                ui,
-                                &format!("v{CURRENT_VERSION}"),
-                                Color32::from_rgb(30, 41, 59),
-                                Color32::from_rgb(148, 163, 184),
-                            );
-                        });
-                        ui.label(
-                            RichText::new("ATK A9 Ultra Max 2.0 • Perfis, Jogos e Atualizações")
-                                .size(11.5)
-                                .color(Color32::from_rgb(100, 116, 139)),
-                        );
-                    });
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        tab_button(ui, &mut self.tab, Tab::Updates, "Atualizações");
-                        tab_button(ui, &mut self.tab, Tab::GamesAndApps, "Jogos & Apps");
-                        tab_button(ui, &mut self.tab, Tab::Profiles, "Perfis & Cores");
-                    });
-                });
-            });
-
-        // Subtle footer toast bar
-        egui::TopBottomPanel::bottom("bottom_bar")
-            .frame(
-                Frame::new()
-                    .fill(Color32::from_rgb(12, 16, 26))
-                    .inner_margin(Margin::symmetric(16, 7))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(26, 34, 50))),
+            // Card 2: Profiles list (name + color)
+            .child(
+                card()
+                    .child(card_title("Personalizar Perfis e Cores"))
+                    .child(card_subtitle(
+                        "Clique no seletor de cor para abrir a paleta completa (RGB/HSLA/Hex) ou escolha um preset rápido.",
+                    ))
+                    .child(v_flex().w_full().mt_3().gap_2().children(profile_rows)),
             )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let toast_txt = self
-                        .status_toast
-                        .as_ref()
-                        .filter(|(_, t)| t.elapsed() < Duration::from_secs(4))
-                        .map(|(s, _)| s.as_str())
-                        .unwrap_or("Alterações aplicadas automaticamente ao ícone da bandeja.");
-                    ui.label(
-                        RichText::new(toast_txt)
-                            .size(11.5)
-                            .color(Color32::from_rgb(148, 163, 184)),
-                    );
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Fechar").clicked() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                    });
-                });
-            });
-
-        egui::CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(Color32::from_rgb(15, 20, 30))
-                    .inner_margin(Margin::same(16)),
+            // Card 3: Appearance & System
+            .child(
+                card()
+                    .child(card_title("Aparência e Sistema"))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .mt_3()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .child("Estilo do ícone na bandeja"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(TEXT_DIM))
+                                            .child("Renderização vetorial multi-DPI em tempo real."),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child({
+                                        let btn = Button::new("style-mouse-ring")
+                                            .small()
+                                            .label("Mouse ATK + Anel")
+                                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                if this.config.icon_style != IconStyle::MouseRing {
+                                                    this.config.icon_style = IconStyle::MouseRing;
+                                                    this.save_config();
+                                                    cx.notify();
+                                                }
+                                            }));
+                                        if is_mouse_ring { btn.primary() } else { btn }
+                                    })
+                                    .child({
+                                        let btn = Button::new("style-minimal-badge")
+                                            .small()
+                                            .label("Badge Minimalista")
+                                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                if this.config.icon_style != IconStyle::MinimalBadge {
+                                                    this.config.icon_style = IconStyle::MinimalBadge;
+                                                    this.save_config();
+                                                    cx.notify();
+                                                }
+                                            }));
+                                        if is_minimal { btn.primary() } else { btn }
+                                    }),
+                            ),
+                    )
+                    .child(divider())
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_2p5()
+                            .child(toggle_row(
+                                "toggle-battery-ring",
+                                "Exibir anel circular de bateria no ícone",
+                                "Mostra o nível de carga ao redor do ícone da bandeja.",
+                                self.config.show_battery_ring,
+                                false,
+                                cx.listener(|this, checked: &bool, _window, cx| {
+                                    this.config.show_battery_ring = *checked;
+                                    this.save_config();
+                                    cx.notify();
+                                }),
+                            ))
+                            .when(cfg!(target_os = "linux"), |el| {
+                                el.child(toggle_row(
+                                    "toggle-kde-osd",
+                                    "Mostrar OSD nativo do KDE ao trocar de perfil",
+                                    "Exibe aviso discreto do Plasma quando o perfil muda.",
+                                    self.config.show_osd,
+                                    false,
+                                    cx.listener(|this, checked: &bool, _window, cx| {
+                                        this.config.show_osd = *checked;
+                                        this.save_config();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(toggle_row(
+                                    "toggle-low-bat",
+                                    "Notificar quando a bateria atingir ≤ 15%",
+                                    "Envia uma notificação do sistema para lembrar de carregar o mouse.",
+                                    self.config.low_battery_notify,
+                                    false,
+                                    cx.listener(|this, checked: &bool, _window, cx| {
+                                        this.config.low_battery_notify = *checked;
+                                        this.save_config();
+                                        cx.notify();
+                                    }),
+                                ))
+                            })
+                            .child(toggle_row(
+                                "toggle-autostart",
+                                "Iniciar automaticamente com o sistema",
+                                "Abre o ATK Status na bandeja ao fazer login.",
+                                self.autostart,
+                                false,
+                                cx.listener(|this, checked: &bool, _window, cx| {
+                                    this.autostart = *checked;
+                                    if let Err(e) = set_autostart(this.autostart) {
+                                        this.autostart = is_autostart_enabled();
+                                        this.set_toast(format!("Autostart: {e}"));
+                                    } else {
+                                        this.set_toast("Autostart atualizado.");
+                                    }
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
             )
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
-                    Tab::Profiles => self.render_profiles_tab(ui),
-                    Tab::GamesAndApps => self.render_games_tab(ui),
-                    Tab::Updates => self.render_updates_tab(ui),
-                });
-            });
+    }
+
+    fn render_games_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let live_match = evaluate_rules(&self.config, &self.running_procs);
+        let can_add_manual = !self.manual_proc_input.read(cx).value().trim().is_empty();
+
+        // Build custom rule rows
+        let mut rule_rows = Vec::with_capacity(self.config.app_rules.len());
+        for (idx, rule) in self.config.app_rules.iter().enumerate() {
+            let enabled = rule.enabled;
+            let proc_name = rule.process_name.clone();
+            let select_entity = self.rule_selects.get(idx).cloned();
+
+            rule_rows.push(
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.))
+                    .bg(rgb(BG_WELL))
+                    .border_1()
+                    .border_color(rgb(BORDER_SUBTLE))
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2p5()
+                            .child(
+                                Checkbox::new(("rule-enabled", idx))
+                                    .checked(enabled)
+                                    .on_click(cx.listener(move |this, checked: &bool, _window, cx| {
+                                        if let Some(r) = this.config.app_rules.get_mut(idx) {
+                                            r.enabled = *checked;
+                                            this.save_config();
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(if enabled {
+                                        rgb(TEXT_PRIMARY)
+                                    } else {
+                                        rgb(TEXT_DIM)
+                                    })
+                                    .child(proc_name),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .when_some(select_entity, |el, sel| {
+                                el.child(div().w(px(210.)).child(Select::new(&sel).small()))
+                            })
+                            .child(
+                                Button::new(("rule-remove", idx))
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Close)
+                                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                                        this.remove_rule(idx, window, cx);
+                                    })),
+                            ),
+                    ),
+            );
+        }
+
+        // Build running processes rows
+        let filter = self
+            .proc_filter_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let mut proc_rows = Vec::new();
+        for (i, proc) in self.running_procs.iter().enumerate() {
+            if !self.show_system_procs
+                && !proc.is_auto_game
+                && is_noisy_system_process(&proc.name)
+            {
+                continue;
+            }
+            if !filter.is_empty()
+                && !proc.name.to_ascii_lowercase().contains(&filter)
+                && !proc.path.to_ascii_lowercase().contains(&filter)
+            {
+                continue;
+            }
+
+            let already_rule = self
+                .config
+                .app_rules
+                .iter()
+                .any(|r| process_matches_rule(&r.process_name, &proc.name));
+            let already_ignored = self
+                .config
+                .ignored_processes
+                .iter()
+                .any(|ig| process_matches_rule(ig, &proc.name));
+
+            let proc_name = proc.name.clone();
+            let proc_path = proc.path.clone();
+            let is_auto_game = proc.is_auto_game;
+
+            let name_for_rule = proc_name.clone();
+            let name_for_ignore = proc_name.clone();
+            let name_for_restore = proc_name.clone();
+
+            proc_rows.push(
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .rounded(px(7.))
+                    .bg(rgb(BG_WELL))
+                    .hover(|s| s.bg(rgb(BG_ROW_HOVER)))
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_2()
+                            .when(is_auto_game && !already_ignored, |el| {
+                                el.child(pill_badge("JOGO", 0x052E16, 0x166534, 0x86EFAC))
+                            })
+                            .when(already_ignored, |el| {
+                                el.child(pill_badge("IGNORADO", 0x1E293B, 0x334155, TEXT_DIM))
+                            })
+                            .child(
+                                v_flex()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(if already_rule {
+                                                rgb(0x93C5FD)
+                                            } else {
+                                                rgb(TEXT_PRIMARY)
+                                            })
+                                            .child(proc_name),
+                                    )
+                                    .when(!proc_path.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(TEXT_DIM))
+                                                .truncate()
+                                                .child(proc_path),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .when(is_auto_game && !already_ignored, |el| {
+                                el.child(
+                                    Button::new(("ignore-proc", i))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Ignorar")
+                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                            this.config
+                                                .ignored_processes
+                                                .push(name_for_ignore.clone());
+                                            this.save_config();
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .when(already_ignored, |el| {
+                                el.child(
+                                    Button::new(("restore-proc", i))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Restaurar")
+                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                            this.config.ignored_processes.retain(|ig| {
+                                                !process_matches_rule(ig, &name_for_restore)
+                                            });
+                                            this.save_config();
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .child(if already_rule {
+                                pill_badge("Adicionado", 0x172554, 0x1D4ED8, 0x93C5FD)
+                                    .into_any_element()
+                            } else {
+                                Button::new(("add-proc-rule", i))
+                                    .xsmall()
+                                    .icon(IconName::Plus)
+                                    .label("Regra")
+                                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                                        this.add_rule_for_process(
+                                            name_for_rule.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .into_any_element()
+                            }),
+                    ),
+            );
+        }
+
+        v_flex()
+            .w_full()
+            .gap_3p5()
+            // Card 1: Master switches + live status
+            .child(
+                card()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(card_title("Troca Automática por Jogo / Aplicativo"))
+                            .child(
+                                Button::new("refresh-procs")
+                                    .small()
+                                    .icon(IconName::RefreshCw)
+                                    .label("Atualizar")
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        this.refresh_processes(cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .mt_3()
+                            .gap_2p5()
+                            .child(toggle_row(
+                                "toggle-auto-switch",
+                                "Ativar troca automática de perfil",
+                                "Alterna automaticamente entre o Perfil Desktop, Games e regras personalizadas.",
+                                self.config.auto_switch_enabled,
+                                false,
+                                cx.listener(|this, checked: &bool, _window, cx| {
+                                    this.config.auto_switch_enabled = *checked;
+                                    this.save_config();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(toggle_row(
+                                "toggle-auto-detect",
+                                "Detectar jogos automaticamente",
+                                "Steam, Epic Games, Riot, Xbox, GOG, Lutris, Heroic, Wine/Proton e Unreal Engine.",
+                                self.config.auto_detect_games,
+                                !self.config.auto_switch_enabled,
+                                cx.listener(|this, checked: &bool, _window, cx| {
+                                    this.config.auto_detect_games = *checked;
+                                    this.save_config();
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .mt_3()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(8.))
+                            .bg(rgb(BG_WELL))
+                            .border_1()
+                            .border_color(rgb(BORDER_SUBTLE))
+                            .child(match live_match {
+                                Some(m) => {
+                                    let target = self.profile_label(m.target_profile);
+                                    let kind = if m.is_custom_rule {
+                                        "Regra personalizada"
+                                    } else {
+                                        "Jogo detectado"
+                                    };
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(pill_badge("ATIVO", 0x052E16, 0x166534, 0x86EFAC))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(TEXT_PRIMARY))
+                                                .child(format!(
+                                                    "{kind}: {}  →  {target}",
+                                                    m.display_name
+                                                )),
+                                        )
+                                        .into_any_element()
+                                }
+                                None => {
+                                    let desktop = self.profile_label(self.config.desktop_profile);
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(pill_badge(
+                                            "DESKTOP",
+                                            0x1E293B,
+                                            0x334155,
+                                            TEXT_MUTED,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(TEXT_MUTED))
+                                                .child(format!(
+                                                    "Nenhum jogo ou regra aberto agora  →  {desktop}"
+                                                )),
+                                        )
+                                        .into_any_element()
+                                }
+                            }),
+                    ),
+            )
+            // Card 2: Custom Rules
+            .child(
+                card()
+                    .child(card_title(
+                        "Regras Personalizadas (Jogos ou Programas Específicos)",
+                    ))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .mt_3()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.manual_proc_input).small()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(210.))
+                                    .child(Select::new(&self.manual_rule_select).small()),
+                            )
+                            .child(
+                                Button::new("add-manual-rule")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::Plus)
+                                    .label("Adicionar")
+                                    .disabled(!can_add_manual)
+                                    .on_click(cx.listener(|this, _ev, window, cx| {
+                                        this.add_manual_rule(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(if rule_rows.is_empty() {
+                        div()
+                            .mt_3()
+                            .text_xs()
+                            .text_color(rgb(TEXT_DIM))
+                            .child("Nenhuma regra personalizada ainda. Adicione acima ou escolha um programa aberto abaixo.")
+                            .into_any_element()
+                    } else {
+                        div()
+                            .mt_3()
+                            .max_h(px(165.))
+                            .overflow_y_scrollbar()
+                            .child(v_flex().w_full().gap_1p5().children(rule_rows))
+                            .into_any_element()
+                    }),
+            )
+            // Card 3: Running programs
+            .child(
+                card()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(card_title("Programas Abertos Agora"))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        div().w(px(230.)).child(
+                                            Input::new(&self.proc_filter_input)
+                                                .small()
+                                                .cleanable(true)
+                                                .prefix(
+                                                    Icon::new(IconName::Search)
+                                                        .xsmall()
+                                                        .text_color(rgb(TEXT_DIM)),
+                                                ),
+                                        ),
+                                    )
+                                    .child(
+                                        Checkbox::new("show-system-procs")
+                                            .label("Sistema")
+                                            .checked(self.show_system_procs)
+                                            .on_click(cx.listener(
+                                                |this, checked: &bool, _window, cx| {
+                                                    this.show_system_procs = *checked;
+                                                    cx.notify();
+                                                },
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(if proc_rows.is_empty() {
+                        div()
+                            .mt_3()
+                            .text_xs()
+                            .text_color(rgb(TEXT_DIM))
+                            .child("Nenhum processo encontrado com este filtro.")
+                            .into_any_element()
+                    } else {
+                        div()
+                            .mt_3()
+                            .max_h(px(210.))
+                            .overflow_y_scrollbar()
+                            .child(v_flex().w_full().gap_1().children(proc_rows))
+                            .into_any_element()
+                    }),
+            )
+    }
+
+    fn render_updates_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let exe_path = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "Desconhecido".into());
+        let cfg_path = AppConfig::config_path().display().to_string();
+
+        let status_color = match self.update_status {
+            UpdateStatusKind::Error => 0xF87171,
+            UpdateStatusKind::Available => 0x60A5FA,
+            UpdateStatusKind::UpToDate => 0x4ADE80,
+            _ => TEXT_MUTED,
+        };
+
+        let update_info = self.update_info.clone();
+
+        v_flex()
+            .w_full()
+            .gap_3p5()
+            // Card 1: Auto-update
+            .child(
+                card()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(card_title("Atualização Automática (GitHub Releases)"))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(pill_badge(
+                                        format!("v{CURRENT_VERSION}"),
+                                        0x172554,
+                                        0x1D4ED8,
+                                        0xBFDBFE,
+                                    ))
+                                    .child(pill_badge("GPUI", 0x1E293B, 0x334155, TEXT_MUTED)),
+                            ),
+                    )
+                    .child(
+                        div().mt_3().child(toggle_row(
+                            "toggle-auto-update",
+                            "Baixar e instalar atualizações automaticamente",
+                            "Verifica novas releases no GitHub em segundo plano e atualiza sem intervenção manual.",
+                            self.config.auto_update,
+                            false,
+                            cx.listener(|this, checked: &bool, _window, cx| {
+                                this.config.auto_update = *checked;
+                                this.save_config();
+                                cx.notify();
+                            }),
+                        )),
+                    )
+                    .child(
+                        h_flex()
+                            .mt_4()
+                            .items_center()
+                            .gap_2p5()
+                            .child(
+                                Button::new("check-updates-btn")
+                                    .small()
+                                    .icon(IconName::RefreshCw)
+                                    .label(if self.update_busy {
+                                        "Verificando..."
+                                    } else {
+                                        "Verificar atualizações agora"
+                                    })
+                                    .disabled(self.update_busy)
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        this.start_update_check(cx);
+                                    })),
+                            )
+                            .when_some(update_info.clone(), |el, info| {
+                                let label = format!("Instalar v{}", info.version);
+                                el.child(
+                                    Button::new("install-update-btn")
+                                        .primary()
+                                        .small()
+                                        .icon(IconName::ArrowDown)
+                                        .label(label)
+                                        .disabled(self.update_busy)
+                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                            this.start_update_install(info.clone(), cx);
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .mt_3()
+                            .text_xs()
+                            .text_color(rgb(status_color))
+                            .child(self.update_message.clone()),
+                    )
+                    .when_some(
+                        update_info.filter(|i| !i.notes.trim().is_empty()),
+                        |el, info| {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .mt_3()
+                                    .p_3()
+                                    .rounded(px(8.))
+                                    .bg(rgb(BG_WELL))
+                                    .border_1()
+                                    .border_color(rgb(BORDER_SUBTLE))
+                                    .max_h(px(150.))
+                                    .overflow_y_scrollbar()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(TEXT_SECONDARY))
+                                            .child(info.notes.trim().to_string()),
+                                    ),
+                            )
+                        },
+                    ),
+            )
+            // Card 2: Installation & Files
+            .child(
+                card()
+                    .child(card_title("Instalação & Arquivos"))
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .mt_3()
+                            .gap_1p5()
+                            .child(info_row("Executável", exe_path))
+                            .child(info_row("Configuração", cfg_path))
+                            .child(info_row(
+                                "Repositório",
+                                format!("https://github.com/{GITHUB_REPO}"),
+                            )),
+                    )
+                    .child(
+                        div().mt_3().child(
+                            Button::new("open-config-folder")
+                                .small()
+                                .icon(IconName::FolderOpen)
+                                .label("Abrir pasta de configuração")
+                                .on_click(|_ev, _window, _cx| {
+                                    open_config_folder();
+                                }),
+                        ),
+                    ),
+            )
     }
 }
 
-fn to_color32(c: ColorRgb) -> Color32 {
-    Color32::from_rgb(c.r, c.g, c.b)
-}
-
-fn card_frame() -> Frame {
-    Frame::new()
-        .fill(Color32::from_rgb(22, 29, 43))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 49, 71)))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(14))
-}
-
-fn badge_pill(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {
-    Frame::new()
-        .fill(bg)
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(7, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.0).strong().color(fg));
-        });
-}
-
-fn tab_button(ui: &mut egui::Ui, current: &mut Tab, target: Tab, label: &str) {
-    let active = *current == target;
-    let fill = if active {
-        Color32::from_rgb(37, 99, 235)
-    } else {
-        Color32::from_rgb(24, 32, 48)
-    };
-    let text_col = if active {
-        Color32::WHITE
-    } else {
-        Color32::from_rgb(148, 163, 184)
-    };
-    let btn = egui::Button::new(RichText::new(label).size(12.5).color(text_col))
-        .fill(fill)
-        .corner_radius(CornerRadius::same(7))
-        .min_size(Vec2::new(98.0, 28.0));
-    if ui.add(btn).clicked() {
-        *current = target;
+impl Render for SettingsView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .size_full()
+            .bg(rgb(BG_APP))
+            .text_color(rgb(TEXT_PRIMARY))
+            .child(self.render_header(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .child(
+                        div().w_full().p_4().child(match self.tab {
+                            SettingsTab::Profiles => self.render_profiles_tab(cx).into_any_element(),
+                            SettingsTab::GamesAndApps => self.render_games_tab(cx).into_any_element(),
+                            SettingsTab::Updates => self.render_updates_tab(cx).into_any_element(),
+                        }),
+                    ),
+            )
+            .child(self.render_footer(cx))
     }
 }
 
-fn draw_color_dot(ui: &mut egui::Ui, color: Color32, diameter: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(diameter), egui::Sense::hover());
-    ui.painter()
-        .circle_filled(rect.center(), diameter * 0.5, color);
+fn card() -> gpui::Div {
+    v_flex()
+        .w_full()
+        .p_4()
+        .rounded(px(12.))
+        .bg(rgb(BG_CARD))
+        .border_1()
+        .border_color(rgb(BORDER_CARD))
 }
 
-fn color_swatch_button(ui: &mut egui::Ui, color: Color32, selected: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::click());
-    let painter = ui.painter();
-    painter.circle_filled(rect.center(), 7.5, color);
-    if selected {
-        painter.circle_stroke(rect.center(), 8.2, Stroke::new(1.8_f32, Color32::WHITE));
-    } else if resp.hovered() {
-        painter.circle_stroke(
-            rect.center(),
-            8.2,
-            Stroke::new(1.2_f32, Color32::from_rgb(203, 213, 225)),
-        );
+fn card_title(title: impl Into<SharedString>) -> gpui::Div {
+    div()
+        .text_sm()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(rgb(TEXT_PRIMARY))
+        .child(title.into())
+}
+
+fn card_subtitle(subtitle: impl Into<SharedString>) -> gpui::Div {
+    div()
+        .mt_1()
+        .text_xs()
+        .text_color(rgb(TEXT_MUTED))
+        .child(subtitle.into())
+}
+
+fn divider() -> gpui::Div {
+    div().w_full().h(px(1.)).my_3().bg(rgb(BORDER_SUBTLE))
+}
+
+fn color_dot(color: Hsla, size_px: f32) -> gpui::Div {
+    div()
+        .w(px(size_px))
+        .h(px(size_px))
+        .rounded_full()
+        .bg(color)
+        .flex_shrink_0()
+}
+
+fn pill_badge(text: impl Into<SharedString>, bg_hex: u32, border_hex: u32, fg_hex: u32) -> gpui::Div {
+    div()
+        .px_2()
+        .py_0p5()
+        .rounded(px(6.))
+        .bg(rgb(bg_hex))
+        .border_1()
+        .border_color(rgb(border_hex))
+        .text_xs()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(rgb(fg_hex))
+        .flex_shrink_0()
+        .child(text.into())
+}
+
+fn info_row(label: &str, value: String) -> gpui::Div {
+    h_flex()
+        .w_full()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .w(px(95.))
+                .text_xs()
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(rgb(TEXT_DIM))
+                .child(format!("{label}:")),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(rgb(TEXT_SECONDARY))
+                .truncate()
+                .child(value),
+        )
+}
+
+fn toggle_row(
+    id: impl Into<gpui::ElementId>,
+    title: impl Into<SharedString>,
+    subtitle: impl Into<SharedString>,
+    checked: bool,
+    disabled: bool,
+    on_click: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> gpui::Div {
+    h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .child(
+            v_flex()
+                .flex_1()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(if disabled {
+                            rgb(TEXT_DIM)
+                        } else {
+                            rgb(TEXT_PRIMARY)
+                        })
+                        .child(title.into()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(TEXT_DIM))
+                        .child(subtitle.into()),
+                ),
+        )
+        .child(
+            Switch::new(id)
+                .checked(checked)
+                .disabled(disabled)
+                .on_click(on_click),
+        )
+}
+
+fn color_rgb_to_hsla(c: ColorRgb) -> Hsla {
+    Rgba {
+        r: c.r as f32 / 255.0,
+        g: c.g as f32 / 255.0,
+        b: c.b as f32 / 255.0,
+        a: 1.0,
     }
-    resp
+    .into()
+}
+
+fn hsla_to_color_rgb(c: Hsla) -> ColorRgb {
+    let rgba = c.to_rgb();
+    ColorRgb::new(
+        (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+    )
+}
+
+fn apply_atk_dark_theme(cx: &mut App) {
+    Theme::change(ThemeMode::Dark, None, cx);
+    let theme = Theme::global_mut(cx);
+    theme.background = rgb(BG_APP).into();
+    theme.foreground = rgb(TEXT_PRIMARY).into();
+    theme.secondary = rgb(BG_CARD).into();
+    theme.secondary_foreground = rgb(TEXT_PRIMARY).into();
+    theme.secondary_hover = rgb(BG_ROW_HOVER).into();
+    theme.popover = rgb(BG_CARD).into();
+    theme.popover_foreground = rgb(TEXT_PRIMARY).into();
+    theme.border = rgb(BORDER_CARD).into();
+    theme.input = rgb(BORDER_CARD).into();
+    theme.primary = rgb(ACCENT_BLUE).into();
+    theme.primary_hover = rgb(0x2563EB).into();
+    theme.primary_foreground = rgb(0xFFFFFF).into();
+    theme.accent = rgb(BG_ROW_HOVER).into();
+    theme.accent_foreground = rgb(TEXT_PRIMARY).into();
+    theme.muted = rgb(BG_WELL).into();
+    theme.muted_foreground = rgb(TEXT_MUTED).into();
+    theme.ring = rgb(ACCENT_BLUE).into();
 }
 
 pub fn run_settings_gui(config: AppConfig) -> Result<(), String> {
-    let icon_rgba = render_tray_rgba(
-        config.icon_style,
-        config.profile_color(config.desktop_profile),
-        '1',
-        true,
-        false,
-        None,
-        false,
-        64,
-    );
-    let app_icon = egui::IconData {
-        rgba: icon_rgba,
-        width: 64,
-        height: 64,
-    };
+    let app = gpui_platform::application().with_assets(Assets);
 
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_app_id("atk-status")
-            .with_title("ATK Status — Configurações")
-            .with_inner_size([740.0, 560.0])
-            .with_min_inner_size([620.0, 460.0])
-            .with_icon(app_icon),
-        ..Default::default()
-    };
+    app.run(move |cx| {
+        gpui_component::init(cx);
+        apply_atk_dark_theme(cx);
 
-    eframe::run_native(
-        "ATK Status",
-        options,
-        Box::new(move |cc| {
-            let mut visuals = egui::Visuals::dark();
-            visuals.window_fill = Color32::from_rgb(15, 20, 30);
-            visuals.panel_fill = Color32::from_rgb(15, 20, 30);
-            visuals.selection.bg_fill = Color32::from_rgb(37, 99, 235);
-            cc.egui_ctx.set_visuals(visuals);
-            Ok(Box::new(SettingsApp::new(config)))
-        }),
-    )
-    .map_err(|e| format!("Falha ao abrir janela de configurações: {e}"))
+        // Exit cleanly when the settings window is closed
+        cx.on_window_closed(|cx, _window_id| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
+        let bounds = WindowBounds::centered(None, size(px(800.), px(640.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(bounds),
+            window_min_size: Some(size(px(680.), px(500.))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("ATK Status — Configurações".into()),
+                appears_transparent: false,
+                traffic_light_position: None,
+            }),
+            app_id: Some("atk-status".into()),
+            window_decorations: Some(WindowDecorations::Server),
+            focus: true,
+            show: true,
+            ..Default::default()
+        };
+
+        let _ = cx.open_window(options, |window, cx| {
+            let view = cx.new(|cx| SettingsView::new(config, window, cx));
+            cx.new(|cx| Root::new(view, window, cx))
+        });
+
+        cx.activate(true);
+    });
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn color_rgb_hsla_roundtrip() {
+        for &(_, hex) in PRESET_COLORS {
+            let orig = ColorRgb::from_hex(hex).unwrap();
+            let back = hsla_to_color_rgb(color_rgb_to_hsla(orig));
+            assert!((orig.r as i16 - back.r as i16).abs() <= 1);
+            assert!((orig.g as i16 - back.g as i16).abs() <= 1);
+            assert!((orig.b as i16 - back.b as i16).abs() <= 1);
+        }
+    }
 }

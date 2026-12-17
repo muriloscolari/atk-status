@@ -26,14 +26,22 @@ curl -fsSL https://raw.githubusercontent.com/muriloscolari/atk-status/main/insta
   - Detecta jogos automaticamente (Steam, Epic Games, Riot, Xbox/GOG/EA/Ubisoft, Lutris, Heroic, Wine/Proton, Unreal Engine e títulos populares).
   - Mantém o perfil de jogos no Alt+Tab e volta automaticamente para o **Perfil para Desktop** ao fechar o jogo.
   - Permite adicionar **qualquer jogo ou programa aberto no sistema** (ou digitar o nome do executável) com um perfil específico dedicado (ex.: Perfil 3 para Blender, Perfil 2 para CS2).
-- **GUI de configurações limpa e sob demanda (`--settings`):**
+- **GUI de configurações nativa em GPUI (`--settings`):**
+  - Construída em **GPUI** (`gpui` + `gpui-component`) com aceleração por GPU (Vulkan no Linux, Direct3D 11 no Windows), tipografia nativa e tema dark moderno.
   - Abre como subprocesso apenas quando solicitada — **0 MB extras de RAM** no processo da bandeja em idle.
-  - Edite perfis, cores (RGB/HSV + presets), regras de jogos/programas abertos no momento e atualizações em tempo real.
+  - Edite perfis, cores (paleta completa HSLA/Hex + presets), regras de jogos/programas abertos no momento e atualizações em tempo real.
 - **Auto-update integrado (GitHub Releases):**
   - Verifica e instala automaticamente novas versões lançadas no GitHub (configurável na GUI ou menu da tray).
 - **Ícones vetoriais multi-DPI** (`resvg` + `tiny-skia`):
   - *Mouse ATK + Anel de Bateria* ou *Badge Minimalista*, com renderização nativa `StatusNotifierItem` no KDE e dark mode + PNG-in-ICO no Windows.
-- **Levíssimo:** ~7 MB de RAM e ~0% de CPU em idle.
+- **Levíssimo:** ~8–9 MB de RAM e ~0% de CPU em idle.
+
+## Versão Legada (egui — sem dependência de Vulkan)
+
+Se você preferir o binário mais compacto com a interface antiga em `egui` (útil em máquinas/VMs sem driver Vulkan no Linux), o código-fonte e os binários compilados continuam disponíveis permanentemente:
+
+- **Código-fonte:** branch [`legacy-egui`](https://github.com/muriloscolari/atk-status/tree/legacy-egui)
+- **Download dos binários antigos (`v0.3.1`):** [Release v0.3.1 (egui)](https://github.com/muriloscolari/atk-status/releases/tag/v0.3.1) (`ATK-Status-Setup.exe`, `atk-status-windows-x86_64.exe` e `atk-status-linux-x86_64`)
 
 ## Comandos úteis
 

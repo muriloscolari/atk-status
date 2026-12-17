@@ -122,9 +122,9 @@ fn download_to_temp(info: &UpdateInfo) -> Result<PathBuf, String> {
         .call()
         .map_err(|e| format!("Falha ao baixar {}: {e}", info.asset_name))?;
 
-    let mut bytes = Vec::with_capacity(4 * 1024 * 1024);
+    let mut bytes = Vec::with_capacity(8 * 1024 * 1024);
     resp.into_reader()
-        .take(64 * 1024 * 1024)
+        .take(128 * 1024 * 1024)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("Erro lendo download: {e}"))?;
 

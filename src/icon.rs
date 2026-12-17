@@ -63,6 +63,7 @@ fn render_svg_to_pixmap(svg: &str, size: u32) -> Pixmap {
 }
 
 /// Convert `tiny_skia::Pixmap` (premultiplied RGBA) to unpremultiplied RGBA8888.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn pixmap_to_straight_rgba(pixmap: &Pixmap) -> Vec<u8> {
     let mut out = Vec::with_capacity(pixmap.data().len());
     for px in pixmap.pixels() {
@@ -453,6 +454,7 @@ pub fn build_tray_svg_for_size(
     }
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn render_tray_rgba(
     style: IconStyle,
     color: ColorRgb,

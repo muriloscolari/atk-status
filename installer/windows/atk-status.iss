@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "0.3.0"
+  #define MyAppVersion "0.4.0"
 #endif
 
 #ifndef MyAppExePath
@@ -56,8 +56,8 @@ Name: "{autodesktop}\ATK Status"; Filename: "{app}\atk-status.exe"; IconFilename
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "AtkStatus"; ValueData: """{app}\atk-status.exe"""; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
-Filename: "{app}\atk-status.exe"; Description: "Iniciar ATK Status agora"; Flags: nowait postinstall skipifsilent
-Filename: "{app}\atk-status.exe"; Flags: nowait skipifnotsilent
+Filename: "{app}\atk-status.exe"; Description: "Iniciar ATK Status agora"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\atk-status.exe"; Flags: nowait skipifnotsilent runasoriginaluser
 
 [Code]
 function PrepareToInstall(var NeedsRestart: Boolean): String;

@@ -1,6 +1,6 @@
 [package]
 name = "atk-status"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 description = "Native lightweight systray monitor for ATK A9 Ultra Max 2.0 (COMPX HID)"
 license = "MIT"
@@ -14,12 +14,10 @@ dirs = "5.0"
 resvg = { version = "0.45", default-features = false }
 tiny-skia = "0.11"
 ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
-eframe = { version = "0.31", default-features = false, features = [
-    "default_fonts",
-    "glow",
-    "wayland",
-    "x11",
-] }
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
+gpui-component = "1.0.0"
+gpui-kit-assets = "1.0.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "0.3", features = ["blocking"] }

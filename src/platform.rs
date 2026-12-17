@@ -135,11 +135,16 @@ pub fn notify_info(title: &str, body: &str) {
 
 pub fn launch_settings_window() {
     if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe)
+        if let Ok(mut child) = std::process::Command::new(exe)
             .arg("--settings")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .spawn();
+            .spawn()
+        {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
     }
 }
 
